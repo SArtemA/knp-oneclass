@@ -1,20 +1,7 @@
-/**
- * @file oneclass_runner.cpp
- * @brief One-class SNN runner for KNP backends (CPU / AltAI-2 emulator).
- *
- * Executes an RBF-like one-class spiking network:
- *   input (N features, rate-coded) -> hidden (K AltAILIF prototype neurons)
- * and prints the total hidden-population spike count per sample (score).
- *
- * Usage:
- *   oneclass_runner <backend.so> <prototypes.csv> <samples.csv> <steps> <activation_threshold>
- *
- *   prototypes.csv : K rows x N cols, integer weights in [-255, 255]
- *   samples.csv    : M rows x N cols, floats in [0, 1]
- *
- * Exit code 0 on success; scores are printed to stdout, one per line.
- */
-
+// KNP spatial batching: each sample owns a disjoint set of input and output neurons.
+#include <algorithm>
+#include <array>
+#include <stdexcept>
 #include <knp/core/messaging/messaging.h>
 #include <knp/framework/backend_loader.h>
 #include <knp/framework/model.h>
@@ -36,36 +23,12 @@ using AltAILIFPopulation = knp::core::Population<knp::neuron_traits::AltAILIF>;
 using DeltaProjection = knp::core::Projection<knp::synapse_traits::DeltaSynapse>;
 
 
-/// Read a CSV file (comma-separated, no header) into a row-major matrix of doubles.
-static std::vector<std::vector<double>> read_csv(const std::string &path)
-{
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("Cannot open file: " + path);
-    std::vector<std::vector<double>> rows;
-    std::string line;
-    while (std::getline(in, line))
-    {
-        if (line.empty()) continue;
-        std::vector<double> row;
-        std::stringstream ss(line);
-        std::string cell;
-        while (std::getline(ss, cell, ',')) row.push_back(std::stod(cell));
-        rows.push_back(std::move(row));
-    }
-    return rows;
-}
-
-
-/// Run one sample through the network on the given backend; return total hidden spikes.
-static size_t run_sample(
-    knp::framework::BackendLoader &loader, const std::string &backend_path,
-    const std::vector<std::vector<int>> &weights,  // K x N quantized prototype weights
-    const std::vector<double> &sample,             // N floats in [0, 1]
+static std::vector<size_t> run_batch(knp::framework::BackendLoader &loader, const std::string &backend_path,
+    const std::vector<int16_t> &weights, const uint16_t *counts, size_t n_in, size_t batch,
     size_t steps, uint16_t activation_threshold)
 {
-    const size_t n_in = sample.size();
-    const size_t n_hidden = weights.size();
-
+    const size_t width = weights.size()/n_in;
+    const size_t n_hidden = width*batch;
     // Neuron parameters: strict LIF, no leak, hard reset.
     auto neuron_generator = [activation_threshold](size_t)
     {
@@ -81,18 +44,18 @@ static size_t run_sample(
     AltAILIFPopulation population{neuron_generator, n_hidden};
 
     // Dense input projection: synapse (n, k) carries weight of prototype k, feature n.
-    auto synapse_generator = [&weights, n_in](size_t index) -> std::optional<DeltaProjection::Synapse>
+    auto synapse_generator = [&weights, n_in, width](size_t index) -> std::optional<DeltaProjection::Synapse>
     {
         const size_t n = index % n_in;
         const size_t k = index / n_in;
-        const int w = weights[k][n];
+        const int w = weights[index % weights.size()];
         const auto type = w >= 0 ? knp::synapse_traits::OutputType::EXCITATORY
                                  : knp::synapse_traits::OutputType::INHIBITORY_CURRENT;
         const float weight = static_cast<float>(w >= 0 ? w : -w);
         if (weight == 0.f) return std::nullopt;
         const knp::synapse_traits::synapse_parameters<knp::synapse_traits::DeltaSynapse> params{
             weight, 1, type};
-        return std::make_tuple(params, n, k);
+        return std::make_tuple(params, n + (k / width)*n_in, k);
     };
 
     DeltaProjection input_projection{
@@ -110,62 +73,52 @@ static size_t run_sample(
     model.add_input_channel(i_channel_uid, input_uid);
     model.add_output_channel(o_channel_uid, output_uid);
 
-    // Deterministic rate coding: feature v in [0,1] -> round(v*steps) spikes,
-    // evenly spread over the simulation window.
-    std::vector<std::vector<size_t>> spike_times(n_in);
-    for (size_t n = 0; n < n_in; ++n)
-    {
-        const size_t count = static_cast<size_t>(sample[n] * steps + 0.5);
-        for (size_t j = 0; j < count; ++j) spike_times[n].push_back(j * steps / (count ? count : 1));
+    std::vector<knp::core::messaging::SpikeData> events(steps);
+    for (size_t n=0; n<n_in*batch; ++n) {
+        const size_t count=counts[n];
+        if (count>steps) throw std::runtime_error("invalid spike count");
+        for (size_t j=0; j<count; ++j) events[j*steps/count].push_back(n);
     }
-    auto input_gen = [&spike_times](knp::core::Step step) -> knp::core::messaging::SpikeData
-    {
-        knp::core::messaging::SpikeData data;
-        for (size_t n = 0; n < spike_times.size(); ++n)
-            for (size_t t : spike_times[n])
-                if (t == step) data.push_back(n);
-        return data;
+    auto input_gen = [&events](knp::core::Step step) -> knp::core::messaging::SpikeData {
+        if (step>=events.size()) return {};
+        return events[step];
     };
-
     auto backend = loader.load(backend_path);
     knp::framework::ModelExecutor executor(model, backend, {{i_channel_uid, input_gen}});
     auto &out_channel = executor.get_loader().get_output_channel(o_channel_uid);
 
     executor.start([steps](size_t step) { return step < steps; });
 
-    size_t total_spikes = 0;
-    for (const auto &msg : out_channel.update()) total_spikes += msg.neuron_indexes_.size();
-    return total_spikes;
+    std::vector<size_t> scores(batch);
+    for (const auto &msg: out_channel.update())
+        for (auto id: msg.neuron_indexes_) ++scores.at(id/width);
+    return scores;
 }
 
-
-int main(int argc, char **argv)
-{
-    if (argc != 6)
-    {
-        std::cerr << "Usage: oneclass_runner <backend.so> <prototypes.csv> <samples.csv> <steps> <activation_threshold>\n";
-        return 1;
-    }
-    try
-    {
-        const std::string backend_path = argv[1];
-        const auto protos_d = read_csv(argv[2]);
-        const auto samples = read_csv(argv[3]);
-        const size_t steps = std::stoul(argv[4]);
-        const auto threshold = static_cast<uint16_t>(std::stoul(argv[5]));
-
-        std::vector<std::vector<int>> weights(protos_d.size());
-        for (size_t k = 0; k < protos_d.size(); ++k)
-            for (double w : protos_d[k]) weights[k].push_back(static_cast<int>(w));
-
-        knp::framework::BackendLoader loader;
-        for (const auto &sample : samples)
-            std::cout << run_sample(loader, backend_path, weights, sample, steps, threshold) << "\n";
-    }
-    catch (const std::exception &e)
-    {
-        std::cerr << "Error: " << e.what() << "\n";
-        return 2;
-    }
-    return 0;
+template<class T> void read_exact(T *p, size_t n) {
+    if (!std::cin.read(reinterpret_cast<char*>(p), n*sizeof(T)))
+        throw std::runtime_error("short binary input");
 }
+
+int main(int argc,char **argv) try {
+    if (argc!=2) throw std::runtime_error("expected backend path");
+    std::array<uint32_t,6> header;
+    read_exact(header.data(), header.size());
+    const auto [rows,cols,k,steps,act,limit]=header;
+    if (!rows || rows>1000000 || !cols || cols>65536 || !k || k>4096 ||
+        !steps || steps>65535 || !act || act>65535 || !limit || limit>32 ||
+        cols*limit>2048 || k*limit>192 ||
+        uint64_t(cols)*k*limit>4000000 || uint64_t(cols)*steps*limit>32000000)
+        throw std::runtime_error("invalid dimensions or parameters");
+    std::vector<int16_t> weights(cols*k);
+    read_exact(weights.data(),weights.size());
+    for(auto w:weights) if(w < -255 || w > 255) throw std::runtime_error("invalid weight");
+    knp::framework::BackendLoader loader;
+    std::vector<uint16_t> counts(cols*limit);
+    for(size_t i=0;i<rows;i+=limit) {
+        size_t b=std::min<size_t>(limit,rows-i);
+        read_exact(counts.data(),cols*b);
+        auto scores=run_batch(loader,argv[1],weights,counts.data(),cols,b,steps,act);
+        for(auto s:scores) std::cout<<"KNP_SCORE "<<s<<'\n';
+    }
+} catch(const std::exception &e) { std::cerr<<e.what()<<'\n'; return 2; }

@@ -6,3 +6,10 @@ demo_output.txt
 build_log.txt
 prototypes.csv
 samples.csv
+reference
+results/
+sweep-results/
+digits-report/
+*.zip
+*.log
+*.bin

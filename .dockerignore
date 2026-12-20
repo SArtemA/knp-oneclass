@@ -1,0 +1,5 @@
+*
+!cpp/
+!cpp/*.cpp
+!cpp/CMakeLists.txt
+!*.py

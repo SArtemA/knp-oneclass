@@ -52,15 +52,22 @@ RUNNER = os.path.join(_HERE, "oneclass_runner")
 
 # --- Низкоуровневый вызов раннера -------------------------------------------
 
-def _run_backend(backend_path, weights_int, samples, steps, activation_threshold, workdir=None):
+def _reference(backend_path, weights_int, samples, steps, activation_threshold, workdir=None):
     """Прогнать samples через SNN на указанном бэкенде, вернуть спайковые скоры."""
-    workdir = workdir or tempfile.mkdtemp(prefix="oneclass_")
+    if workdir is None:
+        with tempfile.TemporaryDirectory(prefix='oneclass_') as directory:
+            return _reference(backend_path, weights_int, samples, steps, activation_threshold, directory)
+    if (samples.ndim != 2 or not samples.size or weights_int.ndim != 2 or not weights_int.size
+            or samples.shape[1] != weights_int.shape[1] or not np.isfinite(samples).all()
+            or np.any((samples < 0) | (samples > 1)) or not np.isfinite(weights_int).all()
+            or np.any(np.abs(weights_int) > 255)):
+        raise ValueError('Invalid runner inputs or incompatible feature counts')
     proto_csv = os.path.join(workdir, "prototypes.csv")
     data_csv = os.path.join(workdir, "samples.csv")
     np.savetxt(proto_csv, weights_int, fmt="%d", delimiter=",")
     np.savetxt(data_csv, samples, fmt="%.6f", delimiter=",")
     out = subprocess.run(
-        [RUNNER, backend_path, proto_csv, data_csv, str(steps), str(activation_threshold)],
+        [os.path.join(_HERE,"reference"), backend_path, proto_csv, data_csv, str(steps), str(activation_threshold)],
         capture_output=True, text=True, check=True,
     )
     # stdout раннера содержит и логи KNP — берём только числовые строки (скоры).
@@ -71,7 +78,38 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
             scores.append(float(line))
         except ValueError:
             continue
+    if len(scores) != len(samples) or not np.isfinite(scores).all():
+        raise ValueError(f'Invalid runner output: {len(scores)} scores for {len(samples)} samples')
     return np.array(scores, dtype=float)
+
+def _run_backend(backend_path, weights_int, samples, steps, activation_threshold):
+    if (samples.ndim != 2 or not samples.size or weights_int.ndim != 2 or not weights_int.size
+            or samples.shape[1] != weights_int.shape[1] or not np.isfinite(samples).all()
+            or np.any((samples < 0) | (samples > 1)) or not np.isfinite(weights_int).all()
+            or np.any(np.abs(weights_int) > 255) or not np.issubdtype(weights_int.dtype,np.integer)):
+        raise ValueError('Invalid runner inputs or incompatible feature counts')
+    if os.getenv('KNP_REFERENCE') == '1':
+        return _reference(backend_path, weights_int, samples, steps, activation_threshold)
+    # Conservative envelope measured on KNP 2.0.0, not a hardware specification.
+    # At 64 x 64 inputs we observed silent loss of AltAI spikes.
+    batch = min(len(samples),int(os.getenv('KNP_BATCH','32')),32,
+                2048//samples.shape[1],192//len(weights_int))
+    if not 1 <= batch <= 256 or not 1 <= steps <= 65535 or not 1 <= activation_threshold <= 65535:
+        raise ValueError('Invalid batch size, steps or activation')
+    # Quantize once, preserving legacy six-place CSV rounding before rate coding.
+    values = np.round(samples,6)
+    ties = np.abs(samples*1e6 - np.floor(samples*1e6) - .5) < 1e-8
+    if ties.any(): values[ties] = [float('%.6f' % v) for v in samples[ties]]
+    counts = np.floor(values*steps+.5).astype('<u2')
+    header = np.asarray([*samples.shape,len(weights_int),steps,activation_threshold,batch],dtype='<u4')
+    payload = header.tobytes()+weights_int.astype('<i2').tobytes()+counts.tobytes()
+    result = subprocess.run([RUNNER,backend_path],input=payload,capture_output=True)
+    if result.returncode:
+        raise RuntimeError(f'KNP [{result.returncode}] {(result.stdout+result.stderr)[-800:]!r}')
+    scores = np.array([int(s[10:]) for s in result.stdout.splitlines() if s.startswith(b'KNP_SCORE ')],float)
+    if len(scores)!=len(samples): raise RuntimeError('KNP score count mismatch')
+    return scores
+
 
 
 # --- Модель ------------------------------------------------------------------
@@ -84,6 +122,7 @@ class OneClassSNN:
         self.n_prototypes = n_prototypes
         self.steps = steps
         self.activation_threshold = activation_threshold
+        self.auto = activation_threshold == "auto"
         self.contamination = contamination
         self.random_state = random_state
         self.architecture = ARCH
@@ -95,6 +134,8 @@ class OneClassSNN:
         близости образца к прототипу — нейрон срабатывает только на «похожих».
         """
         X = np.asarray(X, dtype=float) - self.x_offset_
+        if X.ndim != 2 or not X.size or not np.isfinite(X).all():
+            raise ValueError('Expected a finite nonempty 2D matrix')
         X = np.clip(X, 0.0, None)
         norm = np.linalg.norm(X, axis=1, keepdims=True)
         norm[norm == 0] = 1.0
@@ -103,25 +144,49 @@ class OneClassSNN:
     # -- обучение (только нормальный класс) --
     def fit(self, X, backend=BACKEND_CPU):
         X = np.asarray(X, dtype=float)
+        if (X.ndim != 2 or not X.size or not np.isfinite(X).all()
+                or not 1 <= self.n_prototypes <= len(X) or not 0 <= self.contamination <= 1
+                or not 1 <= self.steps <= 65535 or (not self.auto and not 1 <= self.activation_threshold <= 65535)):
+            raise ValueError('Invalid training matrix or model parameters')
         self.x_offset_ = X.min()
         Xn = self._to_unit(X)
 
         # Прототипы: простой k-means на numpy (на единичной сфере).
         rng = np.random.default_rng(self.random_state)
         centers = Xn[rng.choice(len(Xn), self.n_prototypes, replace=False)]
+        previous = None
         for _ in range(25):
             d = ((Xn[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
             labels = d.argmin(axis=1)
+            if np.array_equal(labels, previous): break
+            previous = labels
             for k in range(self.n_prototypes):
                 if (labels == k).any():
                     centers[k] = Xn[labels == k].mean(axis=0)
-        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        norms = np.linalg.norm(centers, axis=1, keepdims=True)
+        if np.any(norms == 0):
+            raise ValueError('Zero-length prototype: check training data')
+        centers /= norms
         self.prototypes_ = centers
 
         # Квантование в целые веса AltAI-2.
         self.weights_int_ = np.clip(np.round(centers * 255), -255, 255).astype(int)
 
         # Калибровка порога по обучающей выборке.
+        if self.auto:
+            # Seek highest activation with a positive lower quantile on normal data only.
+            # Nonnegative LIF weights: first firing is monotonic in the activation.
+            low, high, best = 1, min(65535, 255*self.steps*2), None
+            while low <= high:
+                self.activation_threshold = (low + high)//2
+                scores = self._scores(Xn, backend)
+                if np.quantile(scores,self.contamination) > 0:
+                    best = self.activation_threshold
+                    low = best + 1
+                else:
+                    high = self.activation_threshold - 1
+            if best is None: raise ValueError('No positive calibration possible')
+            self.activation_threshold = best
         train_scores = self._scores(Xn, backend)
         self.threshold_ = float(np.quantile(train_scores, self.contamination))
         return self
@@ -136,7 +201,7 @@ class OneClassSNN:
 
     def _scores(self, Xn, backend):
         return _run_backend(backend, self.weights_int_, Xn,
-                            self.steps, self.activation_threshold, workdir=_HERE)
+                            self.steps, self.activation_threshold)
 
     # -- сохранение/загрузка --
     def save(self, path):
@@ -179,18 +244,17 @@ def demo():
     print(f"[fit] порог спайкового скора: {model.threshold_:.1f}")
 
     print("\n[predict] инференс на эмуляторе AltAI-2...")
-    s_normal = model.decision_function(X_test_normal)
-    s_anomaly = model.decision_function(X_test_anomaly)
+    test = np.vstack([X_test_normal, X_test_anomaly])
+    s_altai = model.decision_function(test)
+    s_normal, s_anomaly = np.split(s_altai, [len(X_test_normal)])
     auc = _roc_auc(s_normal, s_anomaly)
-    pred = np.concatenate([model.predict(X_test_normal), model.predict(X_test_anomaly)])
+    pred = np.where(s_altai >= model.threshold_, 1, -1)
     y_true = np.concatenate([np.ones(len(X_test_normal)), -np.ones(len(X_test_anomaly))])
     acc = float((pred == y_true).mean())
     print(f"Эмулятор AltAI-2:  ROC AUC = {auc:.3f},  accuracy = {acc:.3f}")
 
     # Контроль: эмулятор vs CPU-бэкенд (результаты должны совпадать).
-    s_cpu = model.decision_function(np.vstack([X_test_normal, X_test_anomaly]),
-                                    backend=BACKEND_CPU)
-    s_altai = np.concatenate([s_normal, s_anomaly])
+    s_cpu = model.decision_function(test, backend=BACKEND_CPU)
     print(f"Совпадение скоров CPU/AltAI: {np.array_equal(s_cpu, s_altai)} "
           f"(max diff = {np.abs(s_cpu - s_altai).max():.0f})")
 
