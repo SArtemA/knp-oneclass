@@ -13,3 +13,12 @@ digits-report/
 *.zip
 *.log
 *.bin
+.venv/
+dist/
+*.egg-info/
+.coverage*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.whl

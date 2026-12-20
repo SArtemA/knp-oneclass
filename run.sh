@@ -3,8 +3,8 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 mode=${1:-tuned}
 case $mode in
-  digits|tuned|auto) args=(compare_digits.py);;
-  test) args=(-m unittest -v test_fast test_digits test_all_digits);;
+  digits|tuned|auto) args=(benchmarks/compare_digits.py);;
+  test) args=(-m unittest discover -s tests/integration -v);;
   *) echo 'run.sh [digits|tuned|auto|test]' >&2; exit 2;;
 esac
 if [[ ! -w /var/run/docker.sock ]]; then
@@ -13,4 +13,4 @@ if [[ ! -w /var/run/docker.sock ]]; then
 fi
 exec docker run --rm --pull=never --network none --cpus 1 --user "$(id -u):$(id -g)" \
   -e DIGITS_MODE="$mode" -e KNP_BATCH="${KNP_BATCH:-32}" -e KNP_REFERENCE="${KNP_REFERENCE:-0}" \
-  knp-oneclass:opt "${args[@]}"
+  --entrypoint python3 knp-oneclass:framework "${args[@]}"

@@ -1,56 +1,84 @@
-# knp-oneclass · пакетный инференс на KNP и AltAI-2
+# knp-oneclass
 
-Оптимизированная версия [MikhailB10101010/knp-oneclass](https://github.com/MikhailB10101010/knp-oneclass). Модель обучается на одном классе. При проверке она выдаёт `+1` для нормы и `-1` для аномалии. One-Class SVM нужен только для сравнения; импульсную сеть исполняют бэкенды KNP.
+Python-библиотека и консольный интерфейс для обнаружения аномалий на Kaspersky Neuromorphic Platform. Модель обучается **только на нормальных примерах**. Каждая строка входной матрицы описывает один объект. Решение `+1` означает норму, `-1` — отклонение. `score` — число спайков, а не вероятность. Чем больше отклик, тем типичнее образец.
 
-## Запуск на Linux x86-64
+Основано на [MikhailB10101010/knp-oneclass](https://github.com/MikhailB10101010/knp-oneclass). Главная документация — на русском. Номер пакета 0.2.0 следует SemVer; обозначения V1 и V2 относятся к архитектурам, а не к релизам.
 
-Нужны Bash, доступ к Docker и **локальный образ `knp-sdk:cuda` с KNP 2.0.0 и AltAI backend 1.0.3**. Проверенная среда: Python 3.11, NumPy 1.24.2, Boost 1.81, CUDA Toolkit 12.9, CMake ≥ 3.25. Физический нейроморфный чип для эмуляции не нужен. Унаследованный `deploy_knp.sh` использует изменяемый `latest`, требует sudo и удаляет контейнер `knp_warmup`, если он существует. Не запускайте его вслепую: версия SDK может отличаться.
+## Что выбрать
 
-Из корня рабочей копии, не из родительского каталога:
+- `OneClassSNN` (V1, `prototype`): k-means, веса прототипов и общий порог активации. Для новых данных начните с `activation_threshold="auto"`. Порог 7000 подбирался для цифры 0 и не универсален.
+- `PopulationSNN` (V2, `population`): экспериментальная сеть с разреженными связями и индивидуальными порогами. Использует абсолютные отклонения от медианы, поэтому может потерять знак сигнала. Проверяйте обе архитектуры на отложенных данных.
+
+Прототипы и входное кодирование рассчитываются в NumPy. Калибровка использует CPU KNP, инференс по умолчанию — **эмулятор AltAI-2**, а не физический ускоритель. Если KNP отсутствует, библиотека не подменяет расчёт другой моделью.
+
+## Собственные данные через Docker
+
+Нужны Linux x86-64, Bash, Docker и локальный базовый образ `knp-sdk:cuda` с KNP 2.0.0 и AltAI backend 1.0.3. Проверено с Python 3.11, NumPy 1.24.2, Boost 1.81 и CUDA Toolkit 12.9. Первый шаг ниже устанавливает зависимости сравнения из PyPI, второй собирает нативные исполнители и Python wheel без сети. Уже имея `knp-oneclass:sklearn`, первый шаг пропустите.
 
 ```bash
 docker build -t knp-oneclass:sklearn - < Dockerfile.sklearn
-docker build --network=none -t knp-oneclass:opt .
-./run.sh test
-./run.sh tuned
+make docker
 ```
 
-Только первый шаг загружает Python-пакеты. Второй собирает оптимизированный и эталонный C++-исполнители в режиме Release. Скрипт запускает уже собранный образ без сети и с ограничением в одно ядро. После правок повторите вторую сборку.
+Унаследованный `deploy_knp.sh` **не нужен для обычной сборки**: он использует `latest`, требует sudo и удаляет контейнер `knp_warmup`, если такой существует. Версия SDK там не гарантируется.
 
-## Режимы
+Подготовьте в `data/` файлы `normal.csv` и `test.csv`: запятая, без заголовка, столбца меток и пропусков. Столбцы и их порядок должны совпадать. Нужно минимум 8 обучающих строк для V1 по умолчанию и 6 для V2. Выходные файлы не должны существовать. Для V2 замените `prototype` на `population`.
 
-- `./run.sh digits` — порог активации 4000, проверка на всём остатке Digits.
-- `./run.sh tuned` — порог 7000, подобранный для нуля. Сравнивает с исходным 4000 и RBF One-Class SVM на одинаковой контрольной части. Это режим по умолчанию.
-- `./run.sh auto` — экспериментальный подбор порога по откликам только нормальных тренировочных примеров. Проверяется положительность нижнего квантиля, а не оптимальность разделения классов.
-- `KNP_REFERENCE=1 ./run.sh tuned` — последовательный эталон с CSV. `KNP_BATCH=8 ./run.sh tuned` — уменьшенный пакет.
+```bash
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
+  knp-oneclass:framework train /data/normal.csv --architecture prototype --output /data/model.npz
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
+  knp-oneclass:framework predict /data/test.csv --model /data/model.npz --output /data/pred.csv
+```
 
-В этих режимах норма — рукописный ноль. Для обучения берутся 70% нулей (seed 42), в `tuned` и `auto` из оставшихся данных исключается валидационная часть 33% (seed 123). Сравнивайте результаты только на одном разбиении. Из-за дисбаланса учитывайте сбалансированную точность, пропуски и ложные тревоги. ROC AUC считает норму положительным классом.
+## Установка через pip из исходников
 
-### Проверка всех десяти цифр
+`pip` устанавливает Python-часть и CLI. Для обучения и прогнозов дополнительно нужны KNP SDK с заголовками, CMake ≥3.25, компилятор C++17, библиотеки бэкендов в `/usr/lib` и собранный исполнитель. Запускайте внутри среды SDK либо используйте Docker выше.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+cmake -S cpp -B build/native -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native -j2
+export KNP_RUNNER="$PWD/build/native/oneclass_runner"
+knp-oneclass train data/normal.csv --output model.npz
+knp-oneclass predict data/test.csv --model model.npz --backend cpu --output predictions.csv
+```
+
+## Python API
+
+```python
+import numpy as np
+from knp_oneclass import BACKEND_CPU, OneClassSNN, PopulationSNN, load_model
+
+normal = np.loadtxt('data/normal.csv', delimiter=',', ndmin=2)
+test = np.loadtxt('data/test.csv', delimiter=',', ndmin=2)
+model = OneClassSNN(n_prototypes=6, steps=30, activation_threshold='auto')
+# Альтернатива: model = PopulationSNN()
+model.fit(normal)
+model.save('example.npz')
+restored = load_model('example.npz')
+labels = restored.predict(test)
+scores = restored.decision_function(test, backend=BACKEND_CPU)
+```
+
+`predict` и `decision_function` запускают расчёт отдельно. Если оценки уже получены, используйте `np.where(scores >= restored.threshold_, 1, -1)`. Нулевой порог V1 принимает все примеры за норму. Не путайте порог активации нейрона и порог решения модели. Загружайте только доверенные NPZ. Пример: [examples/train.py](examples/train.py).
+
+## Тесты и эксперименты
+
+- [Инструкция разработчика](CONTRIBUTING.md): `make check` для Python и стиля C++, `make integration` для локальной проверки KNP.
+- `./run.sh tuned` — контрольный набор Digits с порогом 7000; `auto` — автоматическая калибровка V1; `digits` — исходный протокол 4000 с другим разбиением.
+- `KNP_BATCH=8 ./run.sh tuned` ограничит пакет. `KNP_REFERENCE=1 ./run.sh tuned` включает последовательный CSV-исполнитель V1. V2 требует нового бинарного протокола.
 
 ```bash
 mkdir results
 docker run --rm --network none --cpus 4 --user "$(id -u):$(id -g)" \
-  -v "$PWD/results:/out" knp-oneclass:opt all_digits.py
+  -v "$PWD/results:/out" --entrypoint python3 knp-oneclass:framework benchmarks/all_digits.py
 ```
 
-Используйте новую пустую папку. `all_digits.py` проверяет фиксированные пороги 4000 и 7000, сверяет CPU и AltAI-2 и запускает SVM. В `/out` создаются CSV, оценки NPZ и Markdown. Скрипт может работать долго. Этот режим не подбирает новый порог на контрольных данных.
+В пустой папке `results` появятся CSV, NPZ и Markdown по десяти задачам Digits. Сравнивайте одинаковые разбиения, учитывайте сбалансированную точность, ложные тревоги и пропуски. Эксперименты не включены в быстрый CI.
 
-## Что изменилось
+## Ограничения
 
-`oneclass_snn.py` обучает центры k-means, квантует веса и калибрует порог решения. Двоичный поток в `cpp/oneclass_runner.cpp` передаёт размеры, веса и количества входных спайков. Отдельные группы AltAILIF и проекции DeltaSynapse изолируют образцы в одном запуске. Порядок результатов сохраняется. `cpp/reference.cpp` — исходный исполнитель.
-
-Пакет ограничен 32 изображениями, 2048 входами и 192 нейронами суммарно. Это консервативные программные границы для проверенной конфигурации Digits, не спецификация оборудования. При увеличении пакета до 64 на этой конфигурации наблюдались потерянные спайки без ошибки процесса. При смене SDK или архитектуры повторно проверьте эквивалентность с эталоном.
-
-## Python внутри собранного образа
-
-```python
-from oneclass_snn import OneClassSNN
-
-model = OneClassSNN(n_prototypes=6, steps=30, activation_threshold=7000)
-model.fit(X_normal)
-scores = model.decision_function(X_test)  # число спайков, не расстояние до границы
-labels = model.predict(X_test)
-```
-
-`predict` снова выполняет инференс. Если оценки уже получены, используйте `scores >= model.threshold_` для признака нормы. Обучение прототипов происходит в NumPy, калибровка по умолчанию на CPU KNP, инференс — на эмуляторе AltAI-2. Нулевой порог решения принимает все неотрицательные оценки за норму: проверяйте его для каждого нового класса.
+В одном пакете не более 32 образцов, 2048 входов и 192 нейронов суммарно. Это границы реализации, не спецификация чипа. На больших пакетах наблюдалась потеря спайков. V2 добавляет пустой шаг для доставки последнего события; V1 оставляет прежний горизонт для совместимости. При смене SDK проверяйте эквивалентность с CPU. Известная проблема диагностической сборки AltAI описана в [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -1,5 +1,11 @@
 *
+!src/
 !cpp/
-!cpp/*.cpp
-!cpp/CMakeLists.txt
-!*.py
+!benchmarks/
+!tests/
+!README.md
+!pyproject.toml
+**/__pycache__
+**/*.egg-info
+**/*.npz
+**/build/

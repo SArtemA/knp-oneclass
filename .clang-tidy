@@ -1,0 +1,2 @@
+Checks: '-*,bugprone-branch-clone,bugprone-infinite-loop,bugprone-use-after-move,performance-unnecessary-copy-initialization'
+WarningsAsErrors: '*'
