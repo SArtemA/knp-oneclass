@@ -1,0 +1,6 @@
+include Dockerfile Dockerfile.sklearn Makefile run.sh .dockerignore .clang-format .clang-tidy
+recursive-include cpp *.cpp CMakeLists.txt
+recursive-include benchmarks *.py
+recursive-include examples *.py
+recursive-include tests *.py
+include CONTRIBUTING.md CHANGELOG.md SECURITY.md oneclass_snn.py
