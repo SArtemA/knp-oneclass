@@ -14,7 +14,7 @@ class Console(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             data = Path(d) / "x.csv"
             np.savetxt(data, x, delimiter=",")
-            for arch in ("prototype", "population"):
+            for arch in ("prototype", "population", "hybrid"):
                 model = Path(d) / (arch + ".npz")
                 result = Path(d) / (arch + ".csv")
                 self.assertEqual(

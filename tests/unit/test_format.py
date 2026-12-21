@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -9,6 +10,25 @@ from knp_oneclass.oneclass_snn import _run_backend
 
 
 class FormatTests(unittest.TestCase):
+    @patch.dict("os.environ", KNP_BATCH="32", KNP_REFERENCE="0")
+    @patch("knp_oneclass.oneclass_snn._runner", return_value="runner")
+    @patch("subprocess.run")
+    def test_runner_step_budget(self, run, runner):
+        run.return_value.returncode = 0
+        run.return_value.stdout = b"KNP_SCORE 1\n" * 4
+        weights = np.ones((1, 320), dtype=int)
+        _run_backend(BACKEND_CPU, weights, np.zeros((4, 320)), 50_000, 1)
+        header = np.frombuffer(run.call_args.kwargs["input"], dtype="<u4", count=6)
+        self.assertEqual(header[-1], 2)
+
+    @patch.dict("os.environ", KNP_REFERENCE="0", KNP_BATCH="32")
+    @patch("knp_oneclass.oneclass_snn._runner", return_value="runner")
+    @patch("subprocess.run")
+    def test_single_sample_over_step_budget(self, run, runner):
+        with self.assertRaises(ValueError):
+            _run_backend(BACKEND_CPU, np.ones((1, 640), dtype=int), np.zeros((1, 640)), 50_001, 1)
+        run.assert_not_called()
+
     def test_legacy(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "model.npz"

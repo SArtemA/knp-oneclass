@@ -2,10 +2,11 @@
 
 import numpy as np
 
+from .base import Detector
 from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, _run_backend
 
 
-class PopulationSNN:
+class PopulationSNN(Detector):
     def _encode(self, x):
         x = np.asarray(x, float)
         if x.ndim != 2 or x.shape[1] != len(self.center) or not np.isfinite(x).all():
