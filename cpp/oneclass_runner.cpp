@@ -25,7 +25,7 @@ static std::vector<size_t> run_batch(knp::framework::BackendLoader &loader,
                                      const std::string &backend_path,
                                      const std::vector<int16_t> &weights, const uint16_t *counts,
                                      size_t n_in, size_t batch, size_t steps,
-                                     const std::vector<uint16_t> &levels, bool flush)
+                                     const std::vector<uint16_t> &levels, bool flush, bool hybrid)
 {
     const size_t width = weights.size() / n_in;
     const size_t n_hidden = width * batch;
@@ -67,6 +67,33 @@ static std::vector<size_t> run_batch(knp::framework::BackendLoader &loader,
     knp::core::UID output_uid = population.get_uid();
 
     knp::framework::Network network;
+    // Each sample has its own readout bank. No cross-sample projections.
+    constexpr size_t readouts = 3;
+    if (hybrid)
+    {
+        auto output_neuron = [](size_t index)
+        {
+            knp::neuron_traits::neuron_parameters<knp::neuron_traits::AltAILIF> p{};
+            p.activation_threshold_ = 2 + 2 * (index % readouts);
+            p.potential_leak_ = 0;
+            p.is_reset_ = true;
+            p.potential_reset_value_ = 0;
+            p.negative_activation_threshold_ = 0;
+            return p;
+        };
+        AltAILIFPopulation output{output_neuron, batch * readouts};
+        auto link = [width](size_t i) -> std::optional<DeltaProjection::Synapse>
+        {
+            const knp::synapse_traits::synapse_parameters<knp::synapse_traits::DeltaSynapse> params{
+                1.f, 1, knp::synapse_traits::OutputType::EXCITATORY};
+            const auto src = i / readouts;
+            return std::make_tuple(params, src, (src / width) * readouts + i % readouts);
+        };
+        DeltaProjection fuse{population.get_uid(), output.get_uid(), link, n_hidden * readouts};
+        output_uid = output.get_uid();
+        network.add_population(std::move(output));
+        network.add_projection(std::move(fuse));
+    }
     network.add_population(std::move(population));
     network.add_projection(std::move(input_projection));
 
@@ -96,12 +123,13 @@ static std::vector<size_t> run_batch(knp::framework::BackendLoader &loader,
 
     // Vector protocol: drain the one-step DeltaSynapse delay without new events.
     // Legacy streams retain their original horizon for reference comparisons.
-    executor.start([steps, flush](size_t step) { return step < steps + size_t(flush); });
+    executor.start([steps, flush, hybrid](size_t step)
+                   { return step < steps + size_t(flush) + size_t(hybrid); });
 
     std::vector<size_t> scores(batch);
     for (const auto &msg : out_channel.update())
         for (auto id : msg.neuron_indexes_)
-            ++scores.at(id / width);
+            ++scores.at(id / (hybrid ? readouts : width));
     return scores;
 }
 
@@ -119,14 +147,15 @@ try
     std::array<uint32_t, 6> header;
     read_exact(header.data(), header.size());
     const auto [rows, cols, k, steps, act, limit] = header;
+    const bool hybrid = act == 65536;
     if (!rows || rows > 1000000 || !cols || cols > 65536 || !k || k > 4096 || !steps ||
-        steps > 65535 || act > 65535 || !limit || limit > 32 || cols * limit > 2048 ||
-        k * limit > 192 || uint64_t(cols) * k * limit > 4000000 ||
+        steps > 65535 || act > 65536 || !limit || limit > 32 || cols * limit > 2048 ||
+        (k + (hybrid ? 3 : 0)) * limit > 192 || uint64_t(cols) * k * limit > 4000000 ||
         uint64_t(cols) * steps * limit > 32000000)
         throw std::runtime_error("invalid dimensions or parameters");
     // act=0 denotes a vector of k independent thresholds; nonzero preserves v1.
     std::vector<uint16_t> levels(k, act);
-    if (!act)
+    if (!act || hybrid)
         read_exact(levels.data(), k);
     for (auto value : levels)
         if (!value)
@@ -142,8 +171,8 @@ try
     {
         size_t b = std::min<size_t>(limit, rows - i);
         read_exact(counts.data(), cols * b);
-        auto scores =
-            run_batch(loader, argv[1], weights, counts.data(), cols, b, steps, levels, act == 0);
+        auto scores = run_batch(loader, argv[1], weights, counts.data(), cols, b, steps, levels,
+                                act == 0 || hybrid, hybrid);
         for (auto s : scores)
             std::cout << "KNP_SCORE " << s << '\n';
     }

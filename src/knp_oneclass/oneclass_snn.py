@@ -25,6 +25,8 @@ import tempfile
 
 import numpy as np
 
+from .base import Detector
+
 # --- Архитектура сети -------------------------------------------------------
 
 ARCH = {
@@ -107,7 +109,7 @@ def _reference(backend_path, weights_int, samples, steps, activation_threshold, 
     return np.array(scores, dtype=float)
 
 
-def _run_backend(backend_path, weights_int, samples, steps, activation_threshold):
+def _run_backend(backend_path, weights_int, samples, steps, activation_threshold, *, fusion=False):
     if (
         samples.ndim != 2
         or not samples.size
@@ -129,6 +131,8 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
         or np.any(levels > 65535)
     ):
         raise ValueError("Expected an integer or one threshold per neuron")
+    if fusion and levels.ndim != 1:
+        raise ValueError("Fusion requires a vector of thresholds")
     extra = levels.astype("<u2").tobytes() if levels.ndim else b""
     if os.getenv("KNP_REFERENCE") == "1":
         if extra:
@@ -136,15 +140,18 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
         return _reference(backend_path, weights_int, samples, steps, activation_threshold)
     # Conservative envelope measured on KNP 2.0.0, not a hardware specification.
     # At 64 x 64 inputs we observed silent loss of AltAI spikes.
+    if not 1 <= steps <= 65535:
+        raise ValueError("Invalid steps")
     batch = min(
         len(samples),
         int(os.getenv("KNP_BATCH", "32")),
         32,
         2048 // samples.shape[1],
-        192 // len(weights_int),
+        32_000_000 // (samples.shape[1] * int(steps)),
+        192 // (len(weights_int) + (3 if fusion else 0)),
     )
-    if not 1 <= batch <= 256 or not 1 <= steps <= 65535:
-        raise ValueError("Invalid batch size, steps or activation")
+    if batch < 1:
+        raise ValueError("Invalid batch size or sample exceeds runner limits")
     # Quantize once, preserving legacy six-place CSV rounding before rate coding.
     values = np.round(samples, 6)
     ties = np.abs(samples * 1e6 - np.floor(samples * 1e6) - 0.5) < 1e-8
@@ -152,7 +159,14 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
         values[ties] = [float(f"{v:.6f}") for v in samples[ties]]
     counts = np.floor(values * steps + 0.5).astype("<u2")
     header = np.asarray(
-        [*samples.shape, len(weights_int), steps, 0 if extra else int(levels), batch], dtype="<u4"
+        [
+            *samples.shape,
+            len(weights_int),
+            steps,
+            65536 if fusion else (0 if extra else int(levels)),
+            batch,
+        ],
+        dtype="<u4",
     )
     payload = header.tobytes() + extra + weights_int.astype("<i2").tobytes() + counts.tobytes()
     result = subprocess.run([_runner(), backend_path], input=payload, capture_output=True)
@@ -169,7 +183,7 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
 # --- Модель ------------------------------------------------------------------
 
 
-class OneClassSNN:
+class OneClassSNN(Detector):
     """Одноклассовый классификатор на SNN. API в стиле sklearn."""
 
     def __init__(
@@ -187,6 +201,12 @@ class OneClassSNN:
         self.contamination = contamination
         self.random_state = random_state
         self.architecture = ARCH
+
+    def get_params(self, deep=True):
+        params = super().get_params(deep)
+        if self.auto:
+            params["activation_threshold"] = "auto"
+        return params
 
     def _to_unit(self, X):
         """Сдвиг в неотрицательную область + L2-нормализация каждого образца.
