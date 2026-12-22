@@ -1,0 +1,38 @@
+{
+  "binary": {
+    "mixed_codes": 26,
+    "minimum_mistakes": 165,
+    "normal_zero": 2010,
+    "minimum_missed_if_zero_fp": 640
+  },
+  "sign": {
+    "mixed_codes": 24,
+    "minimum_mistakes": 152,
+    "normal_zero": 2010,
+    "minimum_missed_if_zero_fp": 574
+  },
+  "magnitude": {
+    "mixed_codes": 79,
+    "minimum_mistakes": 97,
+    "normal_zero": 269,
+    "minimum_missed_if_zero_fp": 303
+  },
+  "spatial": {
+    "mixed_codes": 65,
+    "minimum_mistakes": 80,
+    "normal_zero": 269,
+    "minimum_missed_if_zero_fp": 218
+  },
+  "time": {
+    "mixed_codes": 65,
+    "minimum_mistakes": 80,
+    "normal_zero": 269,
+    "minimum_missed_if_zero_fp": 218
+  },
+  "rank_time": {
+    "mixed_codes": 64,
+    "minimum_mistakes": 81,
+    "normal_zero": 201,
+    "minimum_missed_if_zero_fp": 371
+  }
+}
