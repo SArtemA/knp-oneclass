@@ -47,7 +47,11 @@ class GridSearch:
 
     def fit(self, x, y=None):
         x = np.asarray(x, float)
-        if x.ndim != 2 or not np.isfinite(x).all():
+        if (
+            x.ndim != 2
+            or np.isinf(x).any()
+            or (np.isnan(x).any() and getattr(self.estimator, "missing", None) != "median")
+        ):
             raise ValueError("Нужна конечная матрица X")
         labels = np.ones(len(x), int) if y is None else np.asarray(y)
         if labels.shape != (len(x),) or not np.isin(labels, [-1, 1]).all():

@@ -13,4 +13,4 @@ if [[ ! -w /var/run/docker.sock ]]; then
 fi
 exec docker run --rm --pull=never --network none --cpus 1 --user "$(id -u):$(id -g)" \
   -e DIGITS_MODE="$mode" -e KNP_BATCH="${KNP_BATCH:-32}" -e KNP_REFERENCE="${KNP_REFERENCE:-0}" \
-  --entrypoint python3 knp-oneclass:framework "${args[@]}"
+  --entrypoint python3 "${KNP_IMAGE:-knp-oneclass:framework}" "${args[@]}"

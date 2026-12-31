@@ -1,14 +1,24 @@
 """Обнаружение аномалий на KNP."""
 
-from pathlib import Path
-
-import numpy as np
-
+from .automl import AutoML
+from .backends import Backend, KNPBackend
+from .base import Detector
+from .encoders import Encoder, RateEncoder
 from .hybrid import HybridSNN
 from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, OneClassSNN
 from .population import PopulationSNN
+from .registry import create_model, load_model, read_config, register_model
 
 __all__ = [
+    "Detector",
+    "Backend",
+    "KNPBackend",
+    "Encoder",
+    "RateEncoder",
+    "register_model",
+    "create_model",
+    "read_config",
+    "AutoML",
     "HybridSNN",
     "OneClassSNN",
     "PopulationSNN",
@@ -16,15 +26,3 @@ __all__ = [
     "BACKEND_ALTAI",
     "load_model",
 ]
-
-
-def load_model(path: str | Path) -> OneClassSNN | PopulationSNN | HybridSNN:
-    with np.load(path, allow_pickle=False) as archive:
-        kind = str(archive.get("kind", "prototype"))
-    if kind == "hybrid":
-        return HybridSNN.load(path)
-    if kind == "prototype":
-        return OneClassSNN.load(path)
-    if kind == "population":
-        return PopulationSNN.load(path)
-    raise ValueError("Неизвестный формат модели")
