@@ -5,6 +5,10 @@ class Detector:
     def get_params(self, deep=True):
         return {name: getattr(self, name) for name in signature(type(self)).parameters}
 
+    def reset(self):
+        """Сбросить обученное состояние, сохранив гиперпараметры."""
+        return self.set_params()
+
     def set_params(self, **params):
         current = self.get_params()
         if params.keys() - current.keys():

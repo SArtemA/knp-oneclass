@@ -4,11 +4,12 @@ import json
 
 import numpy as np
 
-from .base import Detector
+from .calibration import CalibratedDetector, limit_charge
+from .encoders import RateEncoder
 from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, _run_backend
 
 
-class HybridSNN(Detector):
+class HybridSNN(CalibratedDetector):
     """Экспериментальная сеть. Модель обучается только на нормальных строках."""
 
     def __init__(
@@ -21,6 +22,7 @@ class HybridSNN(Detector):
         backend="altai",
         optimization="accuracy",
         adaptive=False,
+        missing="raise",
     ):
         self.n_prototypes = n_prototypes
         self.time_steps = time_steps
@@ -30,29 +32,18 @@ class HybridSNN(Detector):
         self.optimization = optimization
 
         self.adaptive = adaptive
+        self.missing = missing
 
     def _learn_width(self, x):
         deviation = abs((x - self.center) / self.scale)
         return np.maximum(1.0, np.quantile(deviation, 0.95, axis=0))
 
     def _encode(self, x):
-        a = np.asarray(x, float)
-        if a.ndim != 2 or a.shape[1] != len(self.center) or not np.isfinite(a).all():
-            raise ValueError("Проверьте число признаков и конечность значений")
-        z = np.clip((a - self.center) / self.scale, -30, 30)
-        signed = np.tanh(z / 3)
-        direction = np.c_[1 + signed, 1 - signed]
-        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
-        return np.c_[direction, 1 / (1 + (z / self.width_) ** 2)]
-
-    def fit(self, x):
-        candidate = type(self)(**self.get_params())
-        candidate._fit(x)
-        self.__dict__ = vars(candidate)
-        return self
+        a = self._prepare(x)
+        return RateEncoder(self.center, self.scale, width=self.width_).transform(a)
 
     def _fit(self, x):
-        a = np.asarray(x, float)
+        a = self._prepare(x, training=True)
         if a.ndim != 2 or len(a) < 6 or not 2 <= a.shape[1] <= 512 or not np.isfinite(a).all():
             raise ValueError("Нужно от 6 нормальных строк и 2–512 признаков")
         n, d = a.shape
@@ -109,12 +100,7 @@ class HybridSNN(Detector):
         proto = np.quantile(charge[:, :k], np.linspace(0.05, 0.65, k), axis=0).diagonal()
         radial = np.median(charge[:, k:], axis=0) / np.linspace(2.5, 5.5, k)
         self.levels = np.maximum(1, np.rint(np.r_[proto, radial]).astype(int))
-        # Reserve headroom for the final synchronous input before the hard reset.
-        # Scale each affected neuron independently; calibrate after rounding.
-        for i in range(len(self.levels)):
-            while self.levels[i] + self.weights[i].sum() > 32767:
-                self.weights[i] = np.rint(self.weights[i] / 2)
-                self.levels[i] = (self.levels[i] + 1) // 2
+        limit_charge(self.weights, self.levels)
         scores = self.decision_function(a, BACKEND_CPU)
         if not scores.any():
             raise ValueError("Нет отклика при калибровке")

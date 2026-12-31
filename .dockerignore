@@ -3,6 +3,7 @@
 !cpp/
 !benchmarks/
 !tests/
+!examples/
 !README.md
 !pyproject.toml
 **/__pycache__

@@ -2,21 +2,21 @@
 
 import numpy as np
 
-from .base import Detector
+from .calibration import CalibratedDetector, limit_charge
+from .encoders import RateEncoder
 from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, _run_backend
 
 
-class PopulationSNN(Detector):
-    def _encode(self, x):
-        x = np.asarray(x, float)
-        if x.ndim != 2 or x.shape[1] != len(self.center) or not np.isfinite(x).all():
-            raise ValueError("Expected finite samples with fitted dimensions")
-        # Pair shuffled features only through sparse synapses, not a scalar pre-classifier.
-        z = np.minimum(abs(x - self.center) / self.scale, 100.0)
-        return 1.0 / (1.0 + (z / 2.5) ** 2)
+class PopulationSNN(CalibratedDetector):
+    def __init__(self, *, missing="raise"):
+        self.missing = missing
 
-    def fit(self, x):
-        x = np.asarray(x, float)
+    def _encode(self, x):
+        a = self._prepare(x)
+        return RateEncoder(self.center, self.scale).transform(a)
+
+    def _fit(self, x):
+        x = self._prepare(x, training=True)
         if x.ndim != 2 or len(x) < 6 or not 2 <= x.shape[1] <= 512 or not np.isfinite(x).all():
             raise ValueError("Expected >=6 finite normal examples, 2..512 features")
         self.center = np.median(x, axis=0)
@@ -42,13 +42,13 @@ class PopulationSNN(Detector):
         self.levels = np.clip(
             np.rint(np.median(charge, axis=0) / np.linspace(3.3, 7.7, k)), 1, 65535
         ).astype(int)
+        limit_charge(self.weights, self.levels)
         scores = self.decision_function(x, BACKEND_CPU)
         lower = float(np.quantile(scores, 0.05, method="lower"))
         margin = 2.5 * np.std(scores) / np.sqrt(n) + (0.2 * lower if n < 20 else 0.0)
         self.cut = max(1, int(np.floor(lower - margin)))
         if not scores.any():
             raise ValueError("No spikes during calibration")
-        return self
 
     def decision_function(self, x, backend=BACKEND_ALTAI):
         if not hasattr(self, "weights"):
@@ -62,10 +62,15 @@ class PopulationSNN(Detector):
     def threshold_(self):
         return self.cut
 
+    @threshold_.setter
+    def threshold_(self, value):
+        self.cut = value
+
     def save(self, path):
         np.savez(
             path,
             kind="population",
+            missing=self.missing,
             weights=self.weights,
             levels=self.levels,
             center=self.center,
@@ -78,6 +83,7 @@ class PopulationSNN(Detector):
     def load(cls, path):
         m = cls()
         with np.load(path, allow_pickle=False) as d:
+            m.missing = str(d.get("missing", "raise"))
             m.weights = d["weights"]
             m.levels = d["levels"]
             m.scale = d["scale"]
