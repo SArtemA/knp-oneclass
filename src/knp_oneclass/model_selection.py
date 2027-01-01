@@ -7,6 +7,11 @@ from typing import Any
 
 import numpy as np
 
+from .hybrid import HybridSNN
+from .metrics import OBJECTIVES, anomaly_metrics
+from .oneclass_snn import BACKEND_NUMPY, OneClassSNN
+from .population import PopulationSNN
+
 
 class GridSearch:
     def __init__(
@@ -15,9 +20,10 @@ class GridSearch:
         param_grid,
         *,
         cv=5,
-        scoring="balanced_accuracy",
+        scoring="f2",
         random_state=42,
         target_fpr=0.1,
+        validation_backend=BACKEND_NUMPY,
     ):
         self.estimator = estimator
         self.param_grid = param_grid
@@ -25,6 +31,7 @@ class GridSearch:
         self.scoring = scoring
         self.random_state = random_state
         self.target_fpr = target_fpr
+        self.validation_backend = validation_backend
 
     def _candidates(self, axes):
         return product(*axes)
@@ -34,9 +41,9 @@ class GridSearch:
         abnormal = np.flatnonzero(y == -1)
         if not isinstance(self.cv, int) or not 2 <= self.cv <= len(normal):
             raise ValueError("Недостаточно нормальных строк для cv >= 2")
-        if self.scoring == "balanced_accuracy":
+        if self.scoring in OBJECTIVES:
             if len(abnormal) < self.cv:
-                raise ValueError("Для balanced_accuracy нужна хотя бы одна аномалия на фолд")
+                raise ValueError("Для оценки нужна хотя бы одна аномалия на фолд")
         elif self.scoring != "normal_calibration" or len(abnormal) or not 0 <= self.target_fpr < 1:
             raise ValueError("normal_calibration требует только норму и 0 <= target_fpr < 1")
         rng = np.random.default_rng(self.random_state)
@@ -67,11 +74,14 @@ class GridSearch:
             scores = []
             for train, valid in splits:
                 model = type(self.estimator)(**(base | params)).fit(x[train])
-                pred = model.predict(x[valid])
+                if isinstance(model, (OneClassSNN, PopulationSNN, HybridSNN)):
+                    pred = model.predict(x[valid], backend=self.validation_backend)
+                else:
+                    pred = model.predict(x[valid])
                 normal = labels[valid] == 1
                 fpr = float(np.mean(pred[normal] == -1))
-                if self.scoring == "balanced_accuracy":
-                    score = (1 - fpr + float(np.mean(pred[~normal] == -1))) / 2
+                if self.scoring in OBJECTIVES:
+                    score = anomaly_metrics(labels[valid], pred)[self.scoring]
                 else:
                     score = 1 - abs(fpr - self.target_fpr)
                 scores.append(score)

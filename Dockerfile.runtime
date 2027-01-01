@@ -1,0 +1,10 @@
+ARG SDK=knp-sdk:cuda
+FROM ${SDK} AS build
+COPY cpp /native-src
+RUN cmake -S /native-src -B /native-build -DKNP_NATIVE_RUNTIME=ON -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /native-build --target knp-runtime -j1 \
+    && cmake --install /native-build --prefix /native-install --component runtime
+FROM ${SDK}
+COPY --from=build /native-install/bin/knp-runtime /usr/local/bin/knp-runtime
+ENTRYPOINT ["/usr/local/bin/knp-runtime"]
+CMD ["--help"]

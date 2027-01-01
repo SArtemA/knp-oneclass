@@ -26,6 +26,8 @@ import tempfile
 import numpy as np
 
 from .base import Detector
+from .simulation import simulate, spike_counts
+from .training import TorchTraining
 
 # --- Архитектура сети -------------------------------------------------------
 
@@ -45,6 +47,7 @@ ARCH = {
     "quantization": "веса — целые в диапазоне [-255, 255] (ограничение AltAI-2)",
 }
 
+BACKEND_NUMPY = "numpy"
 BACKEND_CPU = "/usr/lib/libknp-cpu-single-threaded-backend.so"
 BACKEND_ALTAI = "/usr/lib/libknp-altai-backend.so"
 
@@ -110,6 +113,14 @@ def _reference(backend_path, weights_int, samples, steps, activation_threshold, 
 
 
 def _run_backend(backend_path, weights_int, samples, steps, activation_threshold, *, fusion=False):
+    if isinstance(backend_path, TorchTraining):
+        return simulate(
+            weights_int, samples, steps, activation_threshold, fusion=fusion, trainer=backend_path
+        ).astype(float)
+    if backend_path == BACKEND_NUMPY:
+        return simulate(weights_int, samples, steps, activation_threshold, fusion=fusion).astype(
+            float
+        )
     if (
         samples.ndim != 2
         or not samples.size
@@ -153,11 +164,7 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
     if batch < 1:
         raise ValueError("Invalid batch size or sample exceeds runner limits")
     # Quantize once, preserving legacy six-place CSV rounding before rate coding.
-    values = np.round(samples, 6)
-    ties = np.abs(samples * 1e6 - np.floor(samples * 1e6) - 0.5) < 1e-8
-    if ties.any():
-        values[ties] = [float(f"{v:.6f}") for v in samples[ties]]
-    counts = np.floor(values * steps + 0.5).astype("<u2")
+    counts = spike_counts(samples, steps)
     header = np.asarray(
         [
             *samples.shape,
@@ -193,7 +200,12 @@ class OneClassSNN(Detector):
         activation_threshold=4000,
         contamination=0.1,
         random_state=42,
+        *,
+        device="numpy",
+        batch_size=1024,
     ):
+        self.device = device
+        self.batch_size = batch_size
         self.n_prototypes = n_prototypes
         self.steps = steps
         self.activation_threshold = activation_threshold
@@ -223,7 +235,10 @@ class OneClassSNN(Detector):
         return X / norm
 
     # -- обучение (только нормальный класс) --
-    def fit(self, X, backend=BACKEND_CPU):
+    def fit(self, X, backend=None):
+        engine = self._training()
+        if backend is None:
+            backend = engine
         X = np.asarray(X, dtype=float)
         if (
             X.ndim != 2
@@ -238,19 +253,22 @@ class OneClassSNN(Detector):
         self.x_offset_ = X.min()
         Xn = self._to_unit(X)
 
-        # Прототипы: простой k-means на numpy (на единичной сфере).
+        # Прототипы: k-means (на единичной сфере).
         rng = np.random.default_rng(self.random_state)
         centers = Xn[rng.choice(len(Xn), self.n_prototypes, replace=False)]
-        previous = None
-        for _ in range(25):
-            d = ((Xn[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
-            labels = d.argmin(axis=1)
-            if previous is not None and np.array_equal(labels, previous):
-                break
-            previous = labels
-            for k in range(self.n_prototypes):
-                if (labels == k).any():
-                    centers[k] = Xn[labels == k].mean(axis=0)
+        if isinstance(engine, TorchTraining):
+            centers = engine.centers(Xn, centers, directional=False)
+        else:
+            previous = None
+            for _ in range(25):
+                d = ((Xn[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+                labels = d.argmin(axis=1)
+                if previous is not None and np.array_equal(labels, previous):
+                    break
+                previous = labels
+                for k in range(self.n_prototypes):
+                    if (labels == k).any():
+                        centers[k] = Xn[labels == k].mean(axis=0)
         norms = np.linalg.norm(centers, axis=1, keepdims=True)
         if np.any(norms == 0):
             raise ValueError("Zero-length prototype: check training data")
@@ -284,7 +302,7 @@ class OneClassSNN(Detector):
     def decision_function(self, X, backend=BACKEND_ALTAI):
         if not hasattr(self, "threshold_"):
             raise ValueError("Сначала вызовите fit или загрузите модель")
-        return self._scores(self._to_unit(X), backend)
+        return self._scores(self._to_unit(X), self._resolve(backend))
 
     def predict(self, X, backend=BACKEND_ALTAI):
         """+1 = норма, -1 = аномалия (как в sklearn OneClassSVM)."""

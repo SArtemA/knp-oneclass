@@ -5,12 +5,15 @@ from .backends import Backend, KNPBackend
 from .base import Detector
 from .encoders import Encoder, RateEncoder
 from .hybrid import HybridSNN
-from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, OneClassSNN
+from .metrics import anomaly_metrics
+from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, BACKEND_NUMPY, OneClassSNN
 from .population import PopulationSNN
+from .portable import export_model, inspect_model
 from .registry import create_model, load_model, read_config, register_model
 
 __all__ = [
     "Detector",
+    "anomaly_metrics",
     "Backend",
     "KNPBackend",
     "Encoder",
@@ -23,6 +26,9 @@ __all__ = [
     "OneClassSNN",
     "PopulationSNN",
     "BACKEND_CPU",
+    "BACKEND_NUMPY",
     "BACKEND_ALTAI",
     "load_model",
+    "export_model",
+    "inspect_model",
 ]

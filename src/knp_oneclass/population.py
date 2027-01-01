@@ -4,11 +4,14 @@ import numpy as np
 
 from .calibration import CalibratedDetector, limit_charge
 from .encoders import RateEncoder
-from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, _run_backend
+from .oneclass_snn import BACKEND_ALTAI, _run_backend
+from .training import TorchTraining
 
 
 class PopulationSNN(CalibratedDetector):
-    def __init__(self, *, missing="raise"):
+    def __init__(self, *, missing="raise", device="numpy", batch_size=1024):
+        self.device = device
+        self.batch_size = batch_size
         self.missing = missing
 
     def _encode(self, x):
@@ -16,6 +19,7 @@ class PopulationSNN(CalibratedDetector):
         return RateEncoder(self.center, self.scale).transform(a)
 
     def _fit(self, x):
+        engine = self._training()
         x = self._prepare(x, training=True)
         if x.ndim != 2 or len(x) < 6 or not 2 <= x.shape[1] <= 512 or not np.isfinite(x).all():
             raise ValueError("Expected >=6 finite normal examples, 2..512 features")
@@ -37,13 +41,17 @@ class PopulationSNN(CalibratedDetector):
             for t in (24, 32, 48, 64)
             if t == 64 or np.mean(abs(np.rint(rates * t) / t - rates)) <= 0.008
         )
-        charge = np.floor(rates * self.steps + 0.5) @ self.weights.T
+        charge = (
+            engine.charge(rates, self.steps, self.weights)
+            if isinstance(engine, TorchTraining)
+            else np.floor(rates * self.steps + 0.5) @ self.weights.T
+        )
         # Stagger firing levels so a small feature shift need not silence the whole population.
         self.levels = np.clip(
             np.rint(np.median(charge, axis=0) / np.linspace(3.3, 7.7, k)), 1, 65535
         ).astype(int)
         limit_charge(self.weights, self.levels)
-        scores = self.decision_function(x, BACKEND_CPU)
+        scores = self.decision_function(x, engine)
         lower = float(np.quantile(scores, 0.05, method="lower"))
         margin = 2.5 * np.std(scores) / np.sqrt(n) + (0.2 * lower if n < 20 else 0.0)
         self.cut = max(1, int(np.floor(lower - margin)))
@@ -53,7 +61,9 @@ class PopulationSNN(CalibratedDetector):
     def decision_function(self, x, backend=BACKEND_ALTAI):
         if not hasattr(self, "weights"):
             raise ValueError("Сначала вызовите fit или загрузите модель")
-        return _run_backend(backend, self.weights, self._encode(x), self.steps, self.levels)
+        return _run_backend(
+            self._resolve(backend), self.weights, self._encode(x), self.steps, self.levels
+        )
 
     def predict(self, x, backend=BACKEND_ALTAI):
         return np.where(self.decision_function(x, backend) >= self.cut, 1, -1)

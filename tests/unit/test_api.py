@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from knp_oneclass import OneClassSNN, PopulationSNN, load_model
+from knp_oneclass import BACKEND_CPU, OneClassSNN, PopulationSNN, load_model
 from knp_oneclass.cli import main
 
 
@@ -13,7 +13,7 @@ class API(unittest.TestCase):
     def test_missing_binary(self):
         with patch.dict("os.environ", KNP_RUNNER="/does/not/exist"):
             with self.assertRaisesRegex(FileNotFoundError, "KNP_RUNNER"):
-                OneClassSNN(2).fit(np.arange(24).reshape(8, 3))
+                OneClassSNN(2).fit(np.arange(24).reshape(8, 3), backend=BACKEND_CPU)
 
     def test_invalid(self):
         for m in (OneClassSNN(), PopulationSNN()):

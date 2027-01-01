@@ -49,7 +49,9 @@ def test_search():
     assert result.best_params_ == {"cut": 10}
     assert result.best_score_ == 1
     assert result.best_estimator_.ids == set(range(10))
-    assert [r["score"] for r in result.cv_results_] == [0.5, 1, 0.5]
+    assert [r["score"] for r in result.cv_results_] == pytest.approx([5 / 6, 1, 0])
+    legacy = GridSearch(Probe(), grid, cv=3, scoring="balanced_accuracy").fit(x, y)
+    assert [r["score"] for r in legacy.cv_results_] == [0.5, 1, 0.5]
 
     def sample():
         return RandomSearch(Probe(), grid, n_iter=2, cv=3).fit(x, y).cv_results_

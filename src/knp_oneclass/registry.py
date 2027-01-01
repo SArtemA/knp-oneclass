@@ -46,6 +46,10 @@ def create_model(architecture="prototype", **params):
 
 
 def load_model(path: str | Path):
+    if Path(path).suffix == ".knpmodel":
+        from .portable import load_portable
+
+        return load_portable(path)
     with np.load(path, allow_pickle=False) as archive:
         kind = str(archive.get("kind", "prototype"))
     return _lookup(kind).load(path)
