@@ -6,8 +6,10 @@ import numpy as np
 
 from .calibration import choose_cut
 from .hybrid import HybridSNN
-from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, OneClassSNN
+from .metrics import anomaly_metrics, validate_objective
+from .oneclass_snn import BACKEND_ALTAI, OneClassSNN
 from .population import PopulationSNN
+from .training import training_backend, validate_device
 
 
 class BayesianSearch:
@@ -86,7 +88,12 @@ class AutoML:
         random_state=42,
         missing="raise",
         target_fpr=0.1,
-        verify_altai=True,
+        objective="f2",
+        beta=2,
+        constraints=None,
+        verify_altai=False,
+        device="numpy",
+        batch_size=1024,
     ):
         self.architectures = tuple(architectures)
         self.n_iter = n_iter
@@ -94,9 +101,14 @@ class AutoML:
         self.random_state = random_state
         self.missing = missing
         self.target_fpr = target_fpr
+        self.objective, self.beta, self.constraints = objective, beta, constraints
         self.verify_altai = verify_altai
+        self.device = device
+        self.batch_size = batch_size
 
     def validate(self):
+        validate_objective(self.objective, self.beta, self.constraints)
+        validate_device(self.device, self.batch_size)
         if (
             not isinstance(self.verify_altai, bool)
             or type(self.n_iter) is not int
@@ -124,6 +136,9 @@ class AutoML:
 
     def fit(self, train, calibration, validation, cal_labels=None, val_labels=None):
         self.validate()
+        limit = validate_objective(self.objective, self.beta, self.constraints)
+        if cal_labels is None and (self.constraints is not None or self.objective != "f2"):
+            raise ValueError("Без меток используйте target_fpr")
         a, b, c = [np.asarray(v, float) for v in (train, calibration, validation)]
         if (
             any(
@@ -159,21 +174,35 @@ class AutoML:
         results = []
         successful = []
 
+        engine = training_backend(self.device, self.batch_size)
+
         def evaluate(j):
             name, params, _ = options[j]
+            params = dict(params, device=self.device, batch_size=self.batch_size)
             row = dict(architecture=name, params=params)
             try:
                 model = TYPES[name](**params).fit(a)
-                scores = model.decision_function(b, BACKEND_CPU)
-                model.threshold_ = choose_cut(scores, cal_labels, self.target_fpr)
-                response = model.decision_function(c, BACKEND_CPU)
+                scores = model.decision_function(b, engine)
+                model.threshold_ = choose_cut(
+                    scores,
+                    cal_labels,
+                    self.target_fpr,
+                    objective=self.objective,
+                    beta=self.beta,
+                    constraints=self.constraints,
+                )
+                response = model.decision_function(c, engine)
                 pred = response >= model.threshold_
                 if val_labels is None:
                     score = 1 - abs(float((~pred).mean()) - self.target_fpr)
                 else:
-                    score = float(
-                        (pred[val_labels == 1].mean() + (~pred[val_labels == -1]).mean()) / 2
+                    metrics = anomaly_metrics(
+                        val_labels, np.where(pred, 1, -1), response, beta=self.beta
                     )
+                    row.update(metrics)
+                    if metrics["fpr"] > limit:
+                        raise ValueError("Превышен FPR на валидации")
+                    score = metrics[self.objective]
                 row.update(score=score, cut=int(model.threshold_), steps=int(model.steps))
                 return row, model, response
             except ValueError as exc:

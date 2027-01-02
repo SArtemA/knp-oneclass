@@ -26,6 +26,8 @@ import tempfile
 import numpy as np
 
 from .base import Detector
+from .simulation import simulate, spike_counts
+from .training import TorchTraining
 
 # --- Архитектура сети -------------------------------------------------------
 
@@ -45,6 +47,7 @@ ARCH = {
     "quantization": "веса — целые в диапазоне [-255, 255] (ограничение AltAI-2)",
 }
 
+BACKEND_NUMPY = "numpy"
 BACKEND_CPU = "/usr/lib/libknp-cpu-single-threaded-backend.so"
 BACKEND_ALTAI = "/usr/lib/libknp-altai-backend.so"
 
@@ -110,6 +113,14 @@ def _reference(backend_path, weights_int, samples, steps, activation_threshold, 
 
 
 def _run_backend(backend_path, weights_int, samples, steps, activation_threshold, *, fusion=False):
+    if isinstance(backend_path, TorchTraining):
+        return simulate(
+            weights_int, samples, steps, activation_threshold, fusion=fusion, trainer=backend_path
+        ).astype(float)
+    if backend_path == BACKEND_NUMPY:
+        return simulate(weights_int, samples, steps, activation_threshold, fusion=fusion).astype(
+            float
+        )
     if (
         samples.ndim != 2
         or not samples.size
@@ -153,31 +164,51 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
     if batch < 1:
         raise ValueError("Invalid batch size or sample exceeds runner limits")
     # Quantize once, preserving legacy six-place CSV rounding before rate coding.
-    values = np.round(samples, 6)
-    ties = np.abs(samples * 1e6 - np.floor(samples * 1e6) - 0.5) < 1e-8
-    if ties.any():
-        values[ties] = [float(f"{v:.6f}") for v in samples[ties]]
-    counts = np.floor(values * steps + 0.5).astype("<u2")
-    header = np.asarray(
-        [
-            *samples.shape,
-            len(weights_int),
-            steps,
-            65536 if fusion else (0 if extra else int(levels)),
-            batch,
-        ],
-        dtype="<u4",
-    )
-    payload = header.tobytes() + extra + weights_int.astype("<i2").tobytes() + counts.tobytes()
-    result = subprocess.run([_runner(), backend_path], input=payload, capture_output=True)
-    if result.returncode:
-        raise RuntimeError(f"KNP [{result.returncode}] {(result.stdout + result.stderr)[-800:]!r}")
-    scores = np.array(
-        [int(s[10:]) for s in result.stdout.splitlines() if s.startswith(b"KNP_SCORE ")], float
-    )
-    if len(scores) != len(samples):
-        raise RuntimeError("KNP score count mismatch")
-    return scores
+    counts = spike_counts(samples, steps)
+
+    def execute(packet, size):
+        header = np.asarray(
+            [
+                *packet.shape,
+                len(weights_int),
+                steps,
+                65536 if fusion else (0 if extra else int(levels)),
+                size,
+            ],
+            dtype="<u4",
+        )
+        payload = header.tobytes() + extra + weights_int.astype("<i2").tobytes() + packet.tobytes()
+        result = subprocess.run([_runner(), backend_path], input=payload, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(
+                f"KNP [{result.returncode}] {(result.stdout + result.stderr)[-800:]!r}"
+            )
+        scores = np.array(
+            [int(s[10:]) for s in result.stdout.splitlines() if s.startswith(b"KNP_SCORE ")], float
+        )
+        if len(scores) != len(packet):
+            raise RuntimeError("KNP score count mismatch")
+        return scores
+
+    # Probe an active row at every position before using batched AltAI inference.
+    # Never return simulated scores as a substitute for the device response.
+    if backend_path == BACKEND_ALTAI and batch > 1 and np.all(weights_int >= 0):
+        reference = simulate(
+            weights_int, samples[:batch], steps, activation_threshold, fusion=fusion
+        )
+        active = int(reference.argmax())
+        if not reference[active]:
+            batch = 1
+        else:
+            while batch:
+                tail = len(samples) % batch
+                probe = np.repeat(counts[active : active + 1], batch + tail, axis=0)
+                if np.all(execute(probe, batch) == reference[active]):
+                    break
+                batch -= 1
+            if not batch:
+                raise RuntimeError("AltAI-2: несовпадение даже при пакете 1")
+    return execute(counts, batch)
 
 
 # --- Модель ------------------------------------------------------------------
@@ -193,7 +224,12 @@ class OneClassSNN(Detector):
         activation_threshold=4000,
         contamination=0.1,
         random_state=42,
+        *,
+        device="numpy",
+        batch_size=1024,
     ):
+        self.device = device
+        self.batch_size = batch_size
         self.n_prototypes = n_prototypes
         self.steps = steps
         self.activation_threshold = activation_threshold
@@ -223,7 +259,10 @@ class OneClassSNN(Detector):
         return X / norm
 
     # -- обучение (только нормальный класс) --
-    def fit(self, X, backend=BACKEND_CPU):
+    def fit(self, X, backend=None):
+        engine = self._training()
+        if backend is None:
+            backend = engine
         X = np.asarray(X, dtype=float)
         if (
             X.ndim != 2
@@ -238,19 +277,22 @@ class OneClassSNN(Detector):
         self.x_offset_ = X.min()
         Xn = self._to_unit(X)
 
-        # Прототипы: простой k-means на numpy (на единичной сфере).
+        # Прототипы: k-means (на единичной сфере).
         rng = np.random.default_rng(self.random_state)
         centers = Xn[rng.choice(len(Xn), self.n_prototypes, replace=False)]
-        previous = None
-        for _ in range(25):
-            d = ((Xn[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
-            labels = d.argmin(axis=1)
-            if previous is not None and np.array_equal(labels, previous):
-                break
-            previous = labels
-            for k in range(self.n_prototypes):
-                if (labels == k).any():
-                    centers[k] = Xn[labels == k].mean(axis=0)
+        if isinstance(engine, TorchTraining):
+            centers = engine.centers(Xn, centers, directional=False)
+        else:
+            previous = None
+            for _ in range(25):
+                d = ((Xn[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+                labels = d.argmin(axis=1)
+                if previous is not None and np.array_equal(labels, previous):
+                    break
+                previous = labels
+                for k in range(self.n_prototypes):
+                    if (labels == k).any():
+                        centers[k] = Xn[labels == k].mean(axis=0)
         norms = np.linalg.norm(centers, axis=1, keepdims=True)
         if np.any(norms == 0):
             raise ValueError("Zero-length prototype: check training data")
@@ -284,7 +326,7 @@ class OneClassSNN(Detector):
     def decision_function(self, X, backend=BACKEND_ALTAI):
         if not hasattr(self, "threshold_"):
             raise ValueError("Сначала вызовите fit или загрузите модель")
-        return self._scores(self._to_unit(X), backend)
+        return self._scores(self._to_unit(X), self._resolve(backend))
 
     def predict(self, X, backend=BACKEND_ALTAI):
         """+1 = норма, -1 = аномалия (как в sklearn OneClassSVM)."""

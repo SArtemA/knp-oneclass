@@ -30,7 +30,7 @@ def test_missing_and_cut(cls, tmp_path):
     a[0, 0] = m.center[0]
     np.testing.assert_array_equal(m._encode(a), m._encode(x))
     with patch.object(cls, "decision_function", return_value=np.array([1, 4, 4, 7])):
-        m.calibrate(a[:4], [-1, -1, 1, 1])
+        m.calibrate(a[:4], [-1, -1, 1, 1], objective="balanced_accuracy")
         assert m.threshold_ == 2  # 2 and 5 tie; 2 has fewer false alarms
         m.calibrate(a[:4], target_fpr=0.25)
         assert m.threshold_ == 4

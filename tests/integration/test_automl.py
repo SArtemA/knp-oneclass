@@ -22,6 +22,7 @@ class Auto(unittest.TestCase):
             main(
                 [
                     "automl",
+                    "--verify-altai",
                     t,
                     "--calibration",
                     c,

@@ -8,7 +8,10 @@ import numpy as np
 from . import HybridSNN, PopulationSNN, load_model
 from .automl import AutoML
 from .backends import KNPBackend
+from .deployment import prepare_deployment
+from .metrics import OBJECTIVES, anomaly_metrics
 from .model_selection import GridSearch, RandomSearch
+from .portable import inspect_model
 from .registry import create_model, read_config
 
 
@@ -20,6 +23,21 @@ def main(argv: list[str] | None = None) -> int:
         release = "source"
     parser.add_argument("--version", action="version", version=release)
     sub = parser.add_subparsers(dest="command", required=True)
+    pre = sub.add_parser("preflight", help="Проверка пакетов для knp-runtime на AltAI-2")
+    pre.add_argument("model", type=Path)
+    pre.add_argument("data", type=Path)
+    pre.add_argument("--output", type=Path, required=True)
+    pre.add_argument("--runtime", default="knp-runtime")
+    pre.add_argument("--max-batch", type=int, default=32)
+    report = sub.add_parser("metrics", help="Метрики по label,score и истинным меткам")
+    report.add_argument("data", type=Path)
+    report.add_argument("--labels", type=Path, required=True)
+    report.add_argument("--beta", type=float, default=2)
+    export = sub.add_parser("export", help="Конвертировать доверенную NPZ в .knpmodel")
+    export.add_argument("model", type=Path)
+    export.add_argument("--output", required=True, type=Path)
+    inspect = sub.add_parser("inspect", help="Проверить и описать .knpmodel")
+    inspect.add_argument("model", type=Path)
     doctor = sub.add_parser("doctor", help="Проверить запуск контрольной сети KNP")
     doctor.add_argument("--backend", choices=["altai", "cpu"], default="altai")
     train = sub.add_parser("train", help="Обучить на нормальных образцах")
@@ -34,13 +52,14 @@ def main(argv: list[str] | None = None) -> int:
     search.add_argument("--cv", type=int, default=3)
     search.add_argument("--grid", required=True, help="JSON-объект с массивами параметров")
     search.add_argument("--n-iter", type=int, help="Случайный поиск вместо полного")
-    search.add_argument("--backend", choices=["cpu", "altai"], default="altai")
+    search.add_argument("--backend", choices=["numpy", "cpu", "altai"], default="numpy")
     calibrate = sub.add_parser("calibrate", help="Настроить порог V2/V3 на отдельной валидации")
     calibrate.add_argument("--model", type=Path, required=True)
     group = calibrate.add_mutually_exclusive_group()
     group.add_argument("--labels", type=Path)
     group.add_argument("--target-fpr", type=float, default=0.1)
-    auto = sub.add_parser("automl", help="Поиск архитектуры и параметров на KNP")
+    auto = sub.add_parser("automl", help="Подбор архитектуры и параметров")
+    auto.add_argument("--verify-altai", action=argparse.BooleanOptionalAction, default=None)
     auto.add_argument("--calibration", type=Path, required=True)
     auto.add_argument("--validation", type=Path, required=True)
     auto.add_argument("--cal-labels", type=Path)
@@ -48,9 +67,20 @@ def main(argv: list[str] | None = None) -> int:
     auto.add_argument("--target-fpr", type=float)
     auto.add_argument("--jobs", type=int, choices=[1, 2])
     auto.add_argument("--n-iter", type=int)
+    for cmd in (auto, calibrate):
+        cmd.add_argument("--objective", choices=OBJECTIVES)
+        cmd.add_argument("--beta", type=float)
+        cmd.add_argument("--max-fpr", type=float)
+    search.add_argument("--scoring", choices=OBJECTIVES, default="f2")
     for cmd in (train, auto):
         cmd.add_argument("--config", type=Path, help="Конфигурация TOML или JSON")
     for cmd in (train, search, auto):
+        cmd.add_argument(
+            "--device",
+            choices=["numpy", "cpu", "cuda", "auto"],
+            help="Устройство обучения (cpu/cuda/auto требуют PyTorch)",
+        )
+        cmd.add_argument("--batch-size", type=int, help="Размер пакета PyTorch")
         cmd.add_argument(
             "--missing", choices=["raise", "median"], default="raise" if cmd is search else None
         )
@@ -59,10 +89,39 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.command == "preflight":
+            data = np.loadtxt(args.data, delimiter=",", ndmin=2, max_rows=257)
+            print(
+                json.dumps(
+                    prepare_deployment(
+                        args.model,
+                        data,
+                        args.output,
+                        runtime=args.runtime,
+                        max_batch=args.max_batch,
+                    )
+                )
+            )
+            return 0
+        if args.command == "metrics":
+            with args.data.open() as f:
+                header = f.readline().strip() == "label,score"
+            pairs = np.loadtxt(args.data, delimiter=",", skiprows=int(header), ndmin=2)
+            if pairs.shape[1] != 2:
+                raise ValueError("Ожидается label,score")
+            truth = np.loadtxt(args.labels, delimiter=",", ndmin=1)
+            print(json.dumps(anomaly_metrics(truth, pairs[:, 0], pairs[:, 1], beta=args.beta)))
+            return 0
         if args.command == "doctor":
             report = KNPBackend(args.backend).doctor()
             print(json.dumps(report, ensure_ascii=False))
             return 0 if report["ok"] else 1
+        if args.command == "inspect":
+            print(json.dumps(inspect_model(args.model), ensure_ascii=False))
+            return 0
+        if args.command == "export":
+            load_model(args.model).export(args.output)
+            return 0
         params = {}
         if getattr(args, "config", None):
             section = "model" if args.command == "train" else "automl"
@@ -70,16 +129,28 @@ def main(argv: list[str] | None = None) -> int:
             if section not in cfg:
                 raise ValueError("Нет секции " + section)
             params = cfg[section].copy()
+        if getattr(args, "max_fpr", None) is not None:
+            params["constraints"] = {"fpr": args.max_fpr}
+        for key in ("device", "batch_size", "objective", "beta"):
+            if getattr(args, key, None) is not None:
+                params[key] = getattr(args, key)
         if args.output.exists():
             raise ValueError("Выходной файл уже существует")
+
+        if args.command != "predict" and args.output.suffix not in (".npz", ".knpmodel"):
+            raise ValueError("Укажите файл .npz или .knpmodel")
+
+        def save(model):
+            if args.output.suffix == ".knpmodel":
+                model.export(args.output)
+            else:
+                model.save(args.output)
 
         def number(value):
             return np.nan if value.strip().lower() in ("", "na", "nan") else float(value)
 
         x = np.loadtxt(args.data, delimiter=",", ndmin=2, encoding="utf-8", converters=number)
         if args.command == "automl":
-            if args.output.suffix != ".npz":
-                raise ValueError("Укажите файл .npz")
 
             def matrix(path):
                 return np.loadtxt(path, delimiter=",", ndmin=2, encoding="utf-8", converters=number)
@@ -88,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
                 return np.loadtxt(path, delimiter=",", ndmin=1) if path else None
 
             for key, value in [
+                ("verify_altai", args.verify_altai),
                 ("n_iter", args.n_iter),
                 ("n_jobs", args.jobs),
                 ("missing", args.missing),
@@ -103,11 +175,11 @@ def main(argv: list[str] | None = None) -> int:
                 labels_for(args.cal_labels),
                 labels_for(args.val_labels),
             )
-            opt.best_estimator_.save(args.output)
+            save(opt.best_estimator_)
             print(
                 json.dumps(
                     dict(
-                        scoring="balanced_accuracy" if args.cal_labels else "normal_calibration",
+                        scoring=opt.objective if args.cal_labels else "normal_calibration",
                         best_params=opt.best_params_,
                         best_score=opt.best_score_,
                         results=opt.results_,
@@ -117,16 +189,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "calibrate":
             candidate = load_model(args.model)
-            if (
-                not isinstance(candidate, (PopulationSNN, HybridSNN))
-                or args.output.suffix != ".npz"
-            ):
-                raise ValueError("Нужна модель V2/V3 и файл .npz")
+            if not isinstance(candidate, (PopulationSNN, HybridSNN)):
+                raise ValueError("Нужна модель V2/V3")
             y = np.loadtxt(args.labels, delimiter=",", ndmin=1) if args.labels else None
-            candidate.calibrate(x, y, target_fpr=args.target_fpr).save(args.output)
+            save(candidate.calibrate(x, y, target_fpr=args.target_fpr, **params))
         elif args.command == "search":
-            if args.output.suffix != ".npz":
-                raise ValueError("Укажите файл .npz")
             grid = json.loads(args.grid)
             if (
                 not isinstance(grid, dict)
@@ -135,15 +202,28 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 raise ValueError("Укажите объект JSON с массивами без backend")
             labels = np.loadtxt(args.labels, delimiter=",", ndmin=1) if args.labels else None
-            scoring = "balanced_accuracy" if labels is not None else "normal_calibration"
-            estimator = HybridSNN(backend=args.backend, missing=args.missing)
+            scoring = args.scoring if labels is not None else "normal_calibration"
+            local = args.backend == "numpy"
+            estimator = HybridSNN(
+                backend="altai" if local else args.backend, missing=args.missing, **params
+            )
+            validation = "numpy" if local else KNPBackend(args.backend).library
             selection = (
-                GridSearch(estimator, grid, cv=args.cv, scoring=scoring)
+                GridSearch(
+                    estimator, grid, cv=args.cv, scoring=scoring, validation_backend=validation
+                )
                 if args.n_iter is None
-                else RandomSearch(estimator, grid, cv=args.cv, scoring=scoring, n_iter=args.n_iter)
+                else RandomSearch(
+                    estimator,
+                    grid,
+                    cv=args.cv,
+                    scoring=scoring,
+                    validation_backend=validation,
+                    n_iter=args.n_iter,
+                )
             )
             selection.fit(x, labels)
-            selection.best_estimator_.save(args.output)
+            save(selection.best_estimator_)
             print(
                 json.dumps(
                     dict(
@@ -155,8 +235,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif args.command == "train":
-            if args.output.suffix != ".npz":
-                raise ValueError("Укажите файл .npz")
             if args.architecture:
                 params["architecture"] = args.architecture
             if args.missing:
@@ -168,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
                 params.pop("missing")
             model = create_model(**params)
             model.fit(x)
-            model.save(args.output)
+            save(model)
         else:
             model = load_model(args.model)
             scores = KNPBackend(args.backend).score(model, x)

@@ -1,7 +1,8 @@
 import numpy as np
 
 from .base import Detector
-from .oneclass_snn import BACKEND_CPU
+from .metrics import rates, validate_objective
+from .oneclass_snn import BACKEND_NUMPY
 
 
 def limit_charge(weights, levels):
@@ -12,7 +13,19 @@ def limit_charge(weights, levels):
             levels[i] = (levels[i] + 1) // 2
 
 
-def choose_cut(scores, labels, target_fpr):
+def choose_cut(scores, labels, target_fpr, *, objective="f2", beta=2, constraints=None):
+    limit = validate_objective(objective, beta, constraints)
+    scores = np.asarray(scores, dtype=float)
+    if (
+        scores.ndim != 1
+        or not len(scores)
+        or not np.isfinite(scores).all()
+        or np.any(scores < 0)
+        or np.any(scores % 1)
+    ):
+        raise ValueError("Ожидаются числа спайков")
+    if labels is None and (constraints is not None or objective != "f2"):
+        raise ValueError("Без меток используйте target_fpr")
     if labels is None:
         # Each cut flags only scores strictly below it.
         candidates, counts = np.unique(scores, return_counts=True)
@@ -21,14 +34,24 @@ def choose_cut(scores, labels, target_fpr):
         if cut < 1:
             raise ValueError("Целевой FPR недостижим при положительном пороге")
     else:
-        pos = np.sort(scores[labels == 1])
-        neg = np.sort(scores[labels == -1])
+        labels = np.asarray(labels)
+        if labels.shape != scores.shape or set(labels) != {1, -1}:
+            raise ValueError("Нужны оба класса")
+        normal = np.sort(scores[labels == 1])
+        anomalies = np.sort(scores[labels == -1])
         candidates = np.unique(np.r_[1, scores + 1])
-        # Maximize BA exactly; smallest cut wins ties (fewest false alarms).
-        gain = np.searchsorted(neg, candidates) * len(pos) - np.searchsorted(pos, candidates) * len(
-            neg
+        fp = np.searchsorted(normal, candidates)
+        tp = np.searchsorted(anomalies, candidates)
+        metrics = rates(tp, fp, len(anomalies), len(normal), beta)
+        valid = metrics["fpr"] <= limit
+        if not valid.any():
+            raise ValueError("Ограничение FPR недостижимо")
+        gain = (
+            metrics[objective]
+            if objective != "balanced_accuracy"
+            else tp * len(normal) - fp * len(anomalies)
         )
-        cut = int(candidates[gain.argmax()])
+        cut = int(candidates[valid][gain[valid].argmax()])
     return cut
 
 
@@ -63,7 +86,17 @@ class CalibratedDetector(Detector):
             raise ValueError("Пропуски запрещены или столбец полностью пуст при обучении")
         return np.where(np.isnan(a), np.nanmedian(a, axis=0) if training else self.center, a)
 
-    def calibrate(self, x, y=None, *, target_fpr=0.1, backend=BACKEND_CPU):
+    def calibrate(
+        self,
+        x,
+        y=None,
+        *,
+        target_fpr=0.1,
+        objective="f2",
+        beta=2,
+        constraints=None,
+        backend=BACKEND_NUMPY,
+    ):
         """Fit a discrete cut on separate validation data, never on test."""
         a = self._prepare(x)
         if not 0 <= target_fpr < 1:
@@ -72,6 +105,8 @@ class CalibratedDetector(Detector):
         if labels is not None and (labels.shape != (len(a),) or set(labels) != {-1, 1}):
             raise ValueError("Нужны оба класса +1 и -1")
         scores = self.decision_function(a, backend)
-        cut = choose_cut(scores, labels, target_fpr)
+        cut = choose_cut(
+            scores, labels, target_fpr, objective=objective, beta=beta, constraints=constraints
+        )
         self.threshold_ = cut
         return self

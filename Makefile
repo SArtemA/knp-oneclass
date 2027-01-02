@@ -5,7 +5,7 @@ lint:
 	ruff check .
 	ruff format --check .
 	mypy src
-	clang-format --dry-run -Werror cpp/*.cpp
+	clang-format --dry-run -Werror cpp/*.cpp cpp/*.hpp
 	bash -n run.sh
 unit:
 	python -m pytest tests/unit --cov=knp_oneclass --cov-report=term-missing

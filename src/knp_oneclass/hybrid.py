@@ -7,6 +7,7 @@ import numpy as np
 from .calibration import CalibratedDetector, limit_charge
 from .encoders import RateEncoder
 from .oneclass_snn import BACKEND_ALTAI, BACKEND_CPU, _run_backend
+from .training import TorchTraining
 
 
 class HybridSNN(CalibratedDetector):
@@ -23,7 +24,11 @@ class HybridSNN(CalibratedDetector):
         optimization="accuracy",
         adaptive=False,
         missing="raise",
+        device="numpy",
+        batch_size=1024,
     ):
+        self.device = device
+        self.batch_size = batch_size
         self.n_prototypes = n_prototypes
         self.time_steps = time_steps
         self.contamination = contamination
@@ -43,6 +48,7 @@ class HybridSNN(CalibratedDetector):
         return RateEncoder(self.center, self.scale, width=self.width_).transform(a)
 
     def _fit(self, x):
+        engine = self._training()
         a = self._prepare(x, training=True)
         if a.ndim != 2 or len(a) < 6 or not 2 <= a.shape[1] <= 512 or not np.isfinite(a).all():
             raise ValueError("Нужно от 6 нормальных строк и 2–512 признаков")
@@ -73,13 +79,16 @@ class HybridSNN(CalibratedDetector):
         ):
             raise ValueError("Проверьте параметры HybridSNN")
         centers = direction[rng.choice(n, k, replace=False)].copy()
-        for _ in range(20):
-            labels = (direction @ centers.T).argmax(1)
-            for j in range(k):
-                subset = direction[labels == j]
-                if len(subset):
-                    center = subset.mean(0)
-                    centers[j] = center / np.linalg.norm(center)
+        if isinstance(engine, TorchTraining):
+            centers = engine.centers(direction, centers, directional=True)
+        else:
+            for _ in range(20):
+                labels = (direction @ centers.T).argmax(1)
+                for j in range(k):
+                    subset = direction[labels == j]
+                    if len(subset):
+                        center = subset.mean(0)
+                        centers[j] = center / np.linalg.norm(center)
         self.steps = self.time_steps
         if self.optimization != "accuracy":
             # Choose the shortest horizon meeting the requested rate error budget.
@@ -95,13 +104,17 @@ class HybridSNN(CalibratedDetector):
         for j, index in enumerate(rng.permutation(d)):
             selected = (j + np.arange((k + 1) // 2)) % k
             self.weights[k + selected, 2 * d + index] = rng.integers(48, 129, size=len(selected))
-        charge = np.floor(rates * self.steps + 0.5) @ self.weights.T
+        charge = (
+            engine.charge(rates, self.steps, self.weights)
+            if isinstance(engine, TorchTraining)
+            else np.floor(rates * self.steps + 0.5) @ self.weights.T
+        )
         # First bank tests similarity, second measures local departures from normal.
         proto = np.quantile(charge[:, :k], np.linspace(0.05, 0.65, k), axis=0).diagonal()
         radial = np.median(charge[:, k:], axis=0) / np.linspace(2.5, 5.5, k)
         self.levels = np.maximum(1, np.rint(np.r_[proto, radial]).astype(int))
         limit_charge(self.weights, self.levels)
-        scores = self.decision_function(a, BACKEND_CPU)
+        scores = self.decision_function(a, engine)
         if not scores.any():
             raise ValueError("Нет отклика при калибровке")
         low = np.quantile(scores, self.contamination, method="lower")
@@ -113,7 +126,12 @@ class HybridSNN(CalibratedDetector):
         if not hasattr(self, "weights"):
             raise ValueError("Сначала вызовите fit")
         return _run_backend(
-            backend, self.weights, self._encode(x), self.steps, self.levels, fusion=True
+            self._resolve(backend),
+            self.weights,
+            self._encode(x),
+            self.steps,
+            self.levels,
+            fusion=True,
         )
 
     def predict(self, x, backend=None):

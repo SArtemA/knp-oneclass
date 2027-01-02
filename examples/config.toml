@@ -1,4 +1,6 @@
 [model]
+device = "numpy"
+batch_size = 1024
 architecture = "hybrid"
 backend = "altai"
 time_steps = 24
@@ -7,10 +9,15 @@ random_state = 42
 missing = "median"
 
 [automl]
+objective = "f2"
+# Для размеченных данных: objective = "recall" вместо "f2" и
+# constraints = { fpr = 0.05 }
+device = "numpy"
+batch_size = 1024
 architectures = ["population", "hybrid"]
 n_iter = 4
 n_jobs = 1
 random_state = 42
 missing = "median"
 target_fpr = 0.1
-verify_altai = true
+verify_altai = false
