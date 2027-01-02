@@ -8,6 +8,7 @@ import numpy as np
 from . import HybridSNN, PopulationSNN, load_model
 from .automl import AutoML
 from .backends import KNPBackend
+from .deployment import prepare_deployment
 from .metrics import OBJECTIVES, anomaly_metrics
 from .model_selection import GridSearch, RandomSearch
 from .portable import inspect_model
@@ -22,6 +23,12 @@ def main(argv: list[str] | None = None) -> int:
         release = "source"
     parser.add_argument("--version", action="version", version=release)
     sub = parser.add_subparsers(dest="command", required=True)
+    pre = sub.add_parser("preflight", help="Проверка пакетов для knp-runtime на AltAI-2")
+    pre.add_argument("model", type=Path)
+    pre.add_argument("data", type=Path)
+    pre.add_argument("--output", type=Path, required=True)
+    pre.add_argument("--runtime", default="knp-runtime")
+    pre.add_argument("--max-batch", type=int, default=32)
     report = sub.add_parser("metrics", help="Метрики по label,score и истинным меткам")
     report.add_argument("data", type=Path)
     report.add_argument("--labels", type=Path, required=True)
@@ -82,6 +89,20 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.command == "preflight":
+            data = np.loadtxt(args.data, delimiter=",", ndmin=2, max_rows=257)
+            print(
+                json.dumps(
+                    prepare_deployment(
+                        args.model,
+                        data,
+                        args.output,
+                        runtime=args.runtime,
+                        max_batch=args.max_batch,
+                    )
+                )
+            )
+            return 0
         if args.command == "metrics":
             with args.data.open() as f:
                 header = f.readline().strip() == "label,score"

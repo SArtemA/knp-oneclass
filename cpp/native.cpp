@@ -137,7 +137,8 @@ try
 {
     if (argc < 2 || std::string(argv[1]) == "--help")
     {
-        std::cerr << "knp-runtime MODEL.knpmodel [--check] [--batch 1..32] [--backend altai|cpu]\n";
+        std::cerr << "knp-runtime MODEL.knpmodel [--check] [--batch 1..32 | --profile FILE] "
+                     "[--backend altai|cpu]\n";
         return argc < 2 ? 2 : 0;
     }
     auto m = read_detector(argv[1]);
@@ -149,6 +150,16 @@ try
     }
     size_t limit = 1;
     std::string backend = "/usr/lib/libknp-altai-backend.so";
+    if (argc == 4 && std::string(argv[2]) == "--profile")
+    {
+        // Hold the same immutable inode through verification and every loader.load().
+        std::unique_ptr<FILE, decltype(&fclose)> library(fopen(backend.c_str(), "rb"), fclose);
+        if (!library)
+            throw std::runtime_error("cannot open AltAI backend");
+        backend = "/proc/self/fd/" + std::to_string(fileno(library.get()));
+        stream(m, checked_batch(m, argv[3], backend), backend);
+        return 0;
+    }
     for (int i = 2; i < argc; i += 2)
     {
         if (i + 1 >= argc)
@@ -160,6 +171,15 @@ try
             if (r.ec != std::errc{} || r.ptr != val.data() + val.size() || !limit ||
                 limit > m.batch_limit)
                 throw std::runtime_error("invalid batch; see --check");
+        }
+        else if (key == "--probe-fd" && i == 2 && argc == 6 && std::string(argv[4]) == "--batch")
+        {
+            // Internal preflight protocol: inherited library descriptor, never a pathname.
+            int fd{};
+            auto r = std::from_chars(val.data(), val.data() + val.size(), fd);
+            if (r.ec != std::errc{} || r.ptr != val.data() + val.size() || fd < 3)
+                throw std::runtime_error("invalid backend descriptor");
+            backend = "/proc/self/fd/" + std::to_string(fd);
         }
         else if (key == "--backend" && val == "cpu")
             backend = "/usr/lib/libknp-cpu-single-threaded-backend.so";

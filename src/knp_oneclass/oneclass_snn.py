@@ -165,26 +165,50 @@ def _run_backend(backend_path, weights_int, samples, steps, activation_threshold
         raise ValueError("Invalid batch size or sample exceeds runner limits")
     # Quantize once, preserving legacy six-place CSV rounding before rate coding.
     counts = spike_counts(samples, steps)
-    header = np.asarray(
-        [
-            *samples.shape,
-            len(weights_int),
-            steps,
-            65536 if fusion else (0 if extra else int(levels)),
-            batch,
-        ],
-        dtype="<u4",
-    )
-    payload = header.tobytes() + extra + weights_int.astype("<i2").tobytes() + counts.tobytes()
-    result = subprocess.run([_runner(), backend_path], input=payload, capture_output=True)
-    if result.returncode:
-        raise RuntimeError(f"KNP [{result.returncode}] {(result.stdout + result.stderr)[-800:]!r}")
-    scores = np.array(
-        [int(s[10:]) for s in result.stdout.splitlines() if s.startswith(b"KNP_SCORE ")], float
-    )
-    if len(scores) != len(samples):
-        raise RuntimeError("KNP score count mismatch")
-    return scores
+
+    def execute(packet, size):
+        header = np.asarray(
+            [
+                *packet.shape,
+                len(weights_int),
+                steps,
+                65536 if fusion else (0 if extra else int(levels)),
+                size,
+            ],
+            dtype="<u4",
+        )
+        payload = header.tobytes() + extra + weights_int.astype("<i2").tobytes() + packet.tobytes()
+        result = subprocess.run([_runner(), backend_path], input=payload, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(
+                f"KNP [{result.returncode}] {(result.stdout + result.stderr)[-800:]!r}"
+            )
+        scores = np.array(
+            [int(s[10:]) for s in result.stdout.splitlines() if s.startswith(b"KNP_SCORE ")], float
+        )
+        if len(scores) != len(packet):
+            raise RuntimeError("KNP score count mismatch")
+        return scores
+
+    # Probe an active row at every position before using batched AltAI inference.
+    # Never return simulated scores as a substitute for the device response.
+    if backend_path == BACKEND_ALTAI and batch > 1 and np.all(weights_int >= 0):
+        reference = simulate(
+            weights_int, samples[:batch], steps, activation_threshold, fusion=fusion
+        )
+        active = int(reference.argmax())
+        if not reference[active]:
+            batch = 1
+        else:
+            while batch:
+                tail = len(samples) % batch
+                probe = np.repeat(counts[active : active + 1], batch + tail, axis=0)
+                if np.all(execute(probe, batch) == reference[active]):
+                    break
+                batch -= 1
+            if not batch:
+                raise RuntimeError("AltAI-2: несовпадение даже при пакете 1")
+    return execute(counts, batch)
 
 
 # --- Модель ------------------------------------------------------------------

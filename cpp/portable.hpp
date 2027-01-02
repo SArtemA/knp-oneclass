@@ -5,7 +5,7 @@
 
 struct Detector
 {
-    std::string kind;
+    std::string kind, model_hash;
     size_t features{}, cols{}, steps{}, batch_limit{};
     double offset{}, threshold{};
     bool median{};
@@ -14,3 +14,4 @@ struct Detector
     std::vector<uint16_t> levels;
 };
 Detector read_detector(const std::string &path);
+size_t checked_batch(const Detector &, const std::string &, const std::string &);

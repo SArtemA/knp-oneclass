@@ -3,6 +3,7 @@
 from .automl import AutoML
 from .backends import Backend, KNPBackend
 from .base import Detector
+from .deployment import prepare_deployment
 from .encoders import Encoder, RateEncoder
 from .hybrid import HybridSNN
 from .metrics import anomaly_metrics
@@ -13,6 +14,7 @@ from .registry import create_model, load_model, read_config, register_model
 
 __all__ = [
     "Detector",
+    "prepare_deployment",
     "anomaly_metrics",
     "Backend",
     "KNPBackend",

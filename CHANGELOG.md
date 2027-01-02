@@ -2,6 +2,8 @@
 
 ## 0.5.0
 
+- `preflight` и `knp-runtime --profile`: проверка размера пакета AltAI-2 по спайкам и решениям, сохранение проверенного профиля.
+
 - Обучение на хосте: NumPy без SDK, опционально PyTorch CPU/CUDA. CUDA требует отдельной проверки на оборудовании.
 - Экспорт `.knpmodel`, проверка формата и отдельный C++ исполнитель для KNP AltAI-2.
 - Изменение поведения: F2 вместо balanced accuracy при наличии меток. Для воспроизведения старых запусков задайте `objective="balanced_accuracy"` или `scoring="balanced_accuracy"` в GridSearch/RandomSearch.

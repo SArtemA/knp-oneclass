@@ -107,6 +107,7 @@ Detector read_detector(const std::string &path)
     auto cal = object(files.at("calibration.json"));
     require(arch.size() == 4 && cal.size() == 1);
     Detector m;
+    m.model_hash = digest(raw);
     m.kind = arch.at("kind").as_string().c_str();
     const bool first = m.kind == "prototype", hybrid = m.kind == "hybrid";
     require((first || hybrid || m.kind == "population") &&
@@ -156,4 +157,26 @@ Detector read_detector(const std::string &path)
         require(h && std::accumulate(start, start + m.cols, int(h)) <= 32767, "charge limit");
     }
     return m;
+}
+
+size_t checked_batch(const Detector &m, const std::string &path, const std::string &backend)
+{
+    auto file = [](const std::string &name, size_t cap)
+    {
+        std::ifstream in(name, std::ios::binary | std::ios::ate);
+        auto length = in.tellg();
+        require(length > 0 && size_t(length) <= cap, "invalid deployment file");
+        std::string bytes(size_t(length), '\0');
+        in.seekg(0);
+        require(bool(in.read(bytes.data(), length)), "deployment read failed");
+        return bytes;
+    };
+    const auto p = object(file(path, 4096));
+    constexpr size_t cap = 128 * 1024 * 1024;
+    require(p.size() == 5 && p.at("version").as_int64() == 1 &&
+                p.at("model").as_string() == m.model_hash &&
+                p.at("runtime").as_string() == digest(file("/proc/self/exe", cap)) &&
+                p.at("library").as_string() == digest(file(backend, cap)),
+            "deployment profile mismatch; rerun preflight");
+    return dimension(p.at("batch"), int(m.batch_limit));
 }
